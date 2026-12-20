@@ -487,11 +487,14 @@ function OverlayBody({
       const next = inputQueueRef.current.then(async () => {
         setError(null);
         try {
-          await rpc.call("humanInput", {
+          const res = await rpc.call("humanInput", {
             threadId: target.threadId,
             sessionId: target.sessionId,
             action,
           });
+          if (res.copiedText && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(res.copiedText).catch(() => {});
+          }
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err));
         }
@@ -731,8 +734,27 @@ function OverlayBody({
     if (e.key === "Escape") return;
 
     const lower = e.key.toLowerCase();
-    // Let Cmd/Ctrl+V trigger onPaste so the user's local clipboard is pasted into Chrome
+    // Handle Cmd/Ctrl+V: read user's local clipboard and paste into remote Chrome
+    // (falling back to remote Chrome's own clipboard via CDP paste if clipboard read is blocked)
     if ((e.metaKey || e.ctrlKey) && !e.altKey && lower === "v") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (navigator.clipboard?.readText) {
+        void navigator.clipboard
+          .readText()
+          .then((clip) => {
+            if (clip) {
+              void sendInput({ kind: "text", text: clip, submit: false, instant: true });
+            } else {
+              void sendInput({ kind: "key", key: "v", code: "KeyV", modifiers: 2 });
+            }
+          })
+          .catch(() => {
+            void sendInput({ kind: "key", key: "v", code: "KeyV", modifiers: 2 });
+          });
+      } else {
+        void sendInput({ kind: "key", key: "v", code: "KeyV", modifiers: 2 });
+      }
       return;
     }
 
@@ -984,7 +1006,7 @@ function OverlayBody({
               aria-label="Reload page"
               onClick={() => void sendInput({ kind: "reload" })}
             >
-              <Icon name="Reload" className="size-3.5" />
+              <Icon name="RefreshCw" className="size-3.5" />
             </Button>
           </ActionTip>
           <Input

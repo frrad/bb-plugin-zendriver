@@ -268,6 +268,7 @@ export const hostContract = defineRpcContract({
         ok: z.boolean(),
         url: z.string().max(2000),
         title: z.string().max(300),
+        copiedText: z.string().max(100_000).optional(),
       })
       .strict(),
   },
@@ -333,6 +334,7 @@ export const appRpcContract = defineRpcContract({
         ok: z.boolean(),
         url: z.string().max(2000),
         title: z.string().max(300),
+        copiedText: z.string().max(100_000).optional(),
       })
       .strict(),
   },

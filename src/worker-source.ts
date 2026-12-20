@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.1.3";
+export const WORKER_VERSION = "0.1.4";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -507,6 +507,8 @@ class SessionWorker:
                 cdp_commands = ["copy"]
             elif low == "x":
                 cdp_commands = ["cut"]
+            elif low == "v":
+                cdp_commands = ["paste"]
             elif low == "z":
                 cdp_commands = ["redo"] if (resolved_mods & 8) else ["undo"]
             elif low == "y":
@@ -879,9 +881,29 @@ class SessionWorker:
 
         raise RuntimeError(f"Unknown command: {cmd}")
 
+    async def _read_selection_text(self, tab: zd.Tab) -> str:
+        try:
+            res = await tab.evaluate(
+                """(() => {
+                    const el = document.activeElement;
+                    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+                        const s = el.selectionStart, e = el.selectionEnd;
+                        if (typeof s === 'number' && typeof e === 'number' && e > s) {
+                            return el.value.slice(s, e);
+                        }
+                    }
+                    return window.getSelection ? String(window.getSelection()) : '';
+                })()""",
+                await_promise=False,
+            )
+            return str(res or "")[:100_000]
+        except Exception:
+            return ""
+
     async def handle_human_input(self, action: dict[str, Any]) -> dict[str, Any]:
         kind = action["kind"]
         tab = self._tab()
+        copied_text: str | None = None
 
         if kind == "click":
             raw_hold = action.get("holdMs")
@@ -957,12 +979,18 @@ class SessionWorker:
                 await self._dispatch_key(tab, "Enter")
         elif kind == "key":
             raw_hold = action.get("holdMs")
+            key_str = str(action["key"])
+            mods = int(action.get("modifiers") or 0)
+            if (mods & 2) and not (mods & 1) and key_str.lower() in ("c", "x"):
+                sel = await self._read_selection_text(tab)
+                if sel:
+                    copied_text = sel
             await self._dispatch_key(
                 tab,
-                str(action["key"]),
+                key_str,
                 code=str(action.get("code") or ""),
                 text=action.get("text"),
-                modifiers=int(action.get("modifiers") or 0),
+                modifiers=mods,
                 hold_ms=float(raw_hold) if raw_hold is not None else 18.0,
             )
         elif kind == "goto":
@@ -981,7 +1009,10 @@ class SessionWorker:
 
         await tab.sleep(0.02 if kind == "key" else 0.1)
         await self._capture_fallback_frame(tab)
-        return {"ok": True, **(await self._page_meta())}
+        out: dict[str, Any] = {"ok": True, **(await self._page_meta())}
+        if copied_text:
+            out["copiedText"] = copied_text
+        return out
 
 
 async def serve(worker: SessionWorker) -> None:
