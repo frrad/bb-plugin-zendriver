@@ -1,0 +1,845 @@
+// Embedded Python Zendriver worker daemon.
+// Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
+
+export const WORKER_VERSION = "0.1.1";
+
+export const WORKER_PY = String.raw`#!/usr/bin/env python3
+"""BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import zendriver as zd
+from zendriver import cdp
+
+INTERACTIVE_ROLES = {
+    "button",
+    "link",
+    "textbox",
+    "searchbox",
+    "combobox",
+    "listbox",
+    "option",
+    "checkbox",
+    "radio",
+    "switch",
+    "tab",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "slider",
+    "spinbutton",
+    "treeitem",
+    "gridcell",
+    "summary",
+}
+
+SEMANTIC_ROLES = {
+    "heading",
+    "navigation",
+    "main",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "form",
+    "region",
+    "dialog",
+    "alert",
+    "alertdialog",
+    "status",
+    "article",
+    "list",
+    "listitem",
+    "table",
+    "row",
+    "cell",
+    "columnheader",
+    "rowheader",
+    "img",
+    "paragraph",
+    "StaticText",
+}
+
+KEY_MAP: dict[str, tuple[str, str, int, str]] = {
+    # key_name: (key, code, windows_virtual_key_code, text)
+    "Enter": ("Enter", "Enter", 13, "\r"),
+    "Return": ("Enter", "Enter", 13, "\r"),
+    "Tab": ("Tab", "Tab", 9, ""),
+    "Backspace": ("Backspace", "Backspace", 8, ""),
+    "Delete": ("Delete", "Delete", 46, ""),
+    "Escape": ("Escape", "Escape", 27, ""),
+    "Esc": ("Escape", "Escape", 27, ""),
+    "Space": (" ", "Space", 32, " "),
+    "ArrowUp": ("ArrowUp", "ArrowUp", 38, ""),
+    "ArrowDown": ("ArrowDown", "ArrowDown", 40, ""),
+    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "ArrowRight": ("ArrowRight", "ArrowRight", 39, ""),
+    "Home": ("Home", "Home", 36, ""),
+    "End": ("End", "End", 35, ""),
+    "PageUp": ("PageUp", "PageUp", 33, ""),
+    "PageDown": ("PageDown", "PageDown", 34, ""),
+}
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"[zendriver-worker] {msg}\n")
+    sys.stderr.flush()
+
+
+def jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Parse width/height from a JPEG byte stream without external dependencies."""
+    i = 2
+    n = len(data)
+    while i < n - 9:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[i : i + 2])[0]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if i + 7 <= n:
+                height, width = struct.unpack(">HH", data[i + 3 : i + 7])
+                return int(width), int(height)
+            break
+        i += seg_len
+    return 1280, 720
+
+
+def ax_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if hasattr(val, "value"):
+        val = val.value
+    if val is None:
+        return ""
+    return str(val).strip()
+
+
+class SessionWorker:
+    def __init__(
+        self,
+        chrome_path: str,
+        user_data_dir: str,
+        screenshot_dir: str,
+        ignore_gpu_blocklist: bool,
+    ) -> None:
+        self.chrome_path = chrome_path
+        self.user_data_dir = user_data_dir
+        self.screenshot_dir = Path(screenshot_dir)
+        self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+        self.ignore_gpu_blocklist = ignore_gpu_blocklist
+
+        self.browser: zd.Browser | None = None
+        self.active_tab: zd.Tab | None = None
+        self.ref_map: dict[str, int] = {}
+        self.shot_counter = 0
+
+        # Screencast / live preview state
+        self.frame_seq = 0
+        self.latest_frame: dict[str, Any] | None = None
+        self.frame_event = asyncio.Event()
+        self.screencast_tab_id: str | None = None
+        self.screencast_width: int = 0
+        self.screencast_handler_tabs: set[str] = set()
+
+    async def start(self) -> dict[str, Any]:
+        browser_args = [
+            "--window-size=1280,720",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        if self.ignore_gpu_blocklist:
+            browser_args.append("--ignore-gpu-blocklist")
+
+        self.browser = await zd.start(
+            headless=False,
+            sandbox=True,
+            browser_executable_path=self.chrome_path,
+            user_data_dir=self.user_data_dir,
+            browser_args=browser_args,
+        )
+        self.active_tab = self.browser.main_tab
+        if self.active_tab is None:
+            self.active_tab = await self.browser.get("about:blank")
+        await self._ensure_page_info()
+        return await self._page_meta()
+
+    async def stop(self) -> None:
+        if self.browser is not None:
+            try:
+                await self.browser.stop()
+            except Exception as exc:
+                log(f"error stopping browser: {exc}")
+            self.browser = None
+            self.active_tab = None
+
+    def _tab(self) -> zd.Tab:
+        if self.browser is None:
+            raise RuntimeError("Browser is not running")
+        if self.active_tab is not None and self.active_tab in self.browser.tabs:
+            return self.active_tab
+        if self.browser.tabs:
+            self.active_tab = self.browser.tabs[0]
+            return self.active_tab
+        raise RuntimeError("No open browser tabs")
+
+    async def _ensure_page_info(self) -> None:
+        tab = self._tab()
+        try:
+            await tab.update_target()
+        except Exception:
+            pass
+
+    async def _page_meta(self) -> dict[str, str]:
+        tab = self._tab()
+        url = ""
+        title = ""
+        try:
+            await tab.update_target()
+            if tab.target is not None:
+                url = str(tab.target.url or "")[:2000]
+                title = str(tab.target.title or "")[:300]
+        except Exception:
+            pass
+        if not url:
+            try:
+                url = str(await tab.evaluate("location.href", await_promise=False) or "")[:2000]
+            except Exception:
+                url = "about:blank"
+        if not title:
+            try:
+                title = str(await tab.evaluate("document.title", await_promise=False) or "")[:300]
+            except Exception:
+                title = ""
+        return {"url": url, "title": title}
+
+    async def _capture_fallback_frame(self, tab: zd.Tab) -> None:
+        try:
+            b64 = await tab.send(cdp.page.capture_screenshot(format_="jpeg", quality=65))
+            raw = base64.b64decode(b64)
+            w, h = jpeg_dimensions(raw)
+            meta = await self._page_meta()
+            self.frame_seq += 1
+            self.latest_frame = {
+                "sequence": self.frame_seq,
+                "mimeType": "image/jpeg",
+                "data": b64,
+                "width": w,
+                "height": h,
+                "url": meta["url"],
+                "title": meta["title"],
+            }
+            self.frame_event.set()
+            self.frame_event = asyncio.Event()
+        except Exception as exc:
+            log(f"fallback frame capture failed: {exc}")
+
+    async def _ensure_screencast(self, size: str) -> None:
+        tab = self._tab()
+        target_width = 1280 if size == "full" else 640
+        target_height = 720 if size == "full" else 360
+        tab_id = str(getattr(tab.target, "target_id", id(tab)))
+
+        if tab_id not in self.screencast_handler_tabs:
+            async def on_frame(ev: cdp.page.ScreencastFrame) -> None:
+                try:
+                    await tab.send(cdp.page.screencast_frame_ack(session_id=ev.session_id))
+                except Exception:
+                    pass
+                w = int(getattr(ev.metadata, "device_width", 1280) or 1280)
+                h = int(getattr(ev.metadata, "device_height", 720) or 720)
+                url = str(getattr(tab.target, "url", "") or "")[:2000]
+                title = str(getattr(tab.target, "title", "") or "")[:300]
+                self.frame_seq += 1
+                self.latest_frame = {
+                    "sequence": self.frame_seq,
+                    "mimeType": "image/jpeg",
+                    "data": ev.data,
+                    "width": w,
+                    "height": h,
+                    "url": url,
+                    "title": title,
+                }
+                self.frame_event.set()
+                self.frame_event = asyncio.Event()
+
+            tab.add_handler(cdp.page.ScreencastFrame, on_frame)
+            self.screencast_handler_tabs.add(tab_id)
+
+        if self.screencast_tab_id != tab_id or self.screencast_width != target_width:
+            try:
+                await tab.send(cdp.page.stop_screencast())
+            except Exception:
+                pass
+            await tab.send(
+                cdp.page.start_screencast(
+                    format_="jpeg",
+                    quality=65 if size == "full" else 55,
+                    max_width=target_width,
+                    max_height=target_height,
+                    every_nth_frame=1,
+                )
+            )
+            self.screencast_tab_id = tab_id
+            self.screencast_width = target_width
+            if self.latest_frame is None:
+                await self._capture_fallback_frame(tab)
+
+    async def handle_preview(self, params: dict[str, Any]) -> dict[str, Any]:
+        after_seq = int(params.get("afterSequence", 0))
+        wait_ms = int(params.get("waitMs", 5000))
+        size = str(params.get("size", "thumbnail"))
+        await self._ensure_screencast(size)
+
+        if self.latest_frame is not None and self.latest_frame["sequence"] > after_seq:
+            return {"frame": self.latest_frame}
+
+        if wait_ms > 0:
+            ev = self.frame_event
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=wait_ms / 1000.0)
+            except asyncio.TimeoutError:
+                pass
+
+        if self.latest_frame is not None and self.latest_frame["sequence"] > after_seq:
+            return {"frame": self.latest_frame}
+        return {"frame": None}
+
+    async def _dispatch_click(
+        self, tab: zd.Tab, x: float, y: float, button: str = "left", click_count: int = 1
+    ) -> None:
+        btn = cdp.input_.MouseButton(button)
+        await tab.send(cdp.input_.dispatch_mouse_event(type_="mouseMoved", x=x, y=y))
+        await tab.send(
+            cdp.input_.dispatch_mouse_event(
+                type_="mousePressed", x=x, y=y, button=btn, click_count=click_count
+            )
+        )
+        await tab.send(
+            cdp.input_.dispatch_mouse_event(
+                type_="mouseReleased", x=x, y=y, button=btn, click_count=click_count
+            )
+        )
+
+    async def _dispatch_key(self, tab: zd.Tab, key_name: str) -> None:
+        if key_name in KEY_MAP:
+            key, code, vk, text = KEY_MAP[key_name]
+        elif len(key_name) == 1:
+            key = key_name
+            code = f"Key{key_name.upper()}" if key_name.isalpha() else ""
+            vk = ord(key_name.upper())
+            text = key_name
+        else:
+            key, code, vk, text = key_name, key_name, 0, ""
+
+        await tab.send(
+            cdp.input_.dispatch_key_event(
+                type_="rawKeyDown",
+                key=key,
+                code=code,
+                windows_virtual_key_code=vk,
+                native_virtual_key_code=vk,
+                text=text or None,
+                unmodified_text=text or None,
+            )
+        )
+        if text:
+            await tab.send(
+                cdp.input_.dispatch_key_event(
+                    type_="char",
+                    key=key,
+                    code=code,
+                    windows_virtual_key_code=vk,
+                    text=text,
+                    unmodified_text=text,
+                )
+            )
+        await tab.send(
+            cdp.input_.dispatch_key_event(
+                type_="keyUp",
+                key=key,
+                code=code,
+                windows_virtual_key_code=vk,
+                native_virtual_key_code=vk,
+            )
+        )
+
+    async def _point_for_backend_node(self, tab: zd.Tab, backend_node_id: int) -> tuple[float, float]:
+        try:
+            await tab.send(cdp.dom.scroll_into_view_if_needed(backend_node_id=backend_node_id))
+        except Exception:
+            pass
+        try:
+            box = await tab.send(cdp.dom.get_box_model(backend_node_id=backend_node_id))
+            quad = box.content
+            if quad and len(quad) >= 8:
+                xs = [quad[0], quad[2], quad[4], quad[6]]
+                ys = [quad[1], quad[3], quad[5], quad[7]]
+                return sum(xs) / 4.0, sum(ys) / 4.0
+        except Exception:
+            pass
+        remote = await tab.send(cdp.dom.resolve_node(backend_node_id=backend_node_id))
+        if remote.object_id:
+            res = await tab.send(
+                cdp.runtime.call_function_on(
+                    function_declaration="function() { this.scrollIntoView({block:'center'}); const r = this.getBoundingClientRect(); return {x: r.left + r.width/2, y: r.top + r.height/2}; }",
+                    object_id=remote.object_id,
+                    return_by_value=True,
+                )
+            )
+            val = res[0].value if res and res[0] else None
+            if isinstance(val, dict) and "x" in val and "y" in val:
+                return float(val["x"]), float(val["y"])
+        raise RuntimeError(f"Could not resolve coordinates for element (backend_node_id={backend_node_id})")
+
+    async def _build_snapshot(self, tab: zd.Tab, max_nodes: int) -> str:
+        nodes = await tab.send(cdp.accessibility.get_full_ax_tree())
+        by_id: dict[str, Any] = {str(n.node_id): n for n in nodes}
+        child_ids_all: set[str] = set()
+        for n in nodes:
+            for cid in (n.child_ids or []):
+                child_ids_all.add(str(cid))
+        roots = [n for n in nodes if str(n.node_id) not in child_ids_all]
+        if not roots and nodes:
+            roots = [nodes[0]]
+
+        self.ref_map.clear()
+        ref_counter = 0
+        lines: list[str] = []
+
+        def visit(node: Any, depth: int, parent_name: str) -> None:
+            nonlocal ref_counter
+            if len(lines) >= max_nodes:
+                return
+            role = ax_str(getattr(node, "role", None))
+            name = ax_str(getattr(node, "name", None))
+            value = ax_str(getattr(node, "value", None))
+            ignored = bool(getattr(node, "ignored", False))
+            backend_id = getattr(node, "backend_dom_node_id", None)
+
+            props_str = []
+            focusable = False
+            for prop in (getattr(node, "properties", None) or []):
+                pname = str(getattr(prop, "name", "") or "")
+                pval = getattr(getattr(prop, "value", None), "value", None)
+                if pname == "focusable" and pval is True:
+                    focusable = True
+                elif pname in ("checked", "selected", "expanded", "disabled", "required") and pval not in (None, False, "false"):
+                    props_str.append(f"{pname}={pval}" if pval is not True else pname)
+
+            is_interactive = role in INTERACTIVE_ROLES or (focusable and backend_id is not None and role not in ("RootWebArea", "generic", "none"))
+            is_semantic = role in SEMANTIC_ROLES
+
+            emit = False
+            if not ignored:
+                if is_interactive:
+                    emit = True
+                elif role == "StaticText":
+                    if name and name != parent_name:
+                        emit = True
+                elif is_semantic and (name or value or props_str):
+                    emit = True
+
+            next_depth = depth
+            if emit:
+                ref_tag = ""
+                if is_interactive and backend_id is not None:
+                    ref_counter += 1
+                    ref = f"e{ref_counter}"
+                    self.ref_map[ref] = int(backend_id)
+                    ref_tag = f" [ref={ref}]"
+
+                indent = "  " * min(depth, 10)
+                parts = [f"{indent}- {role}"]
+                if name:
+                    short_name = name.replace("\n", " ")[:180]
+                    parts.append(json.dumps(short_name))
+                if ref_tag:
+                    parts.append(ref_tag.strip())
+                if value:
+                    short_val = value.replace("\n", " ")[:120]
+                    parts.append(f"value={json.dumps(short_val)}")
+                if props_str:
+                    parts.append(" ".join(props_str))
+                lines.append(" ".join(parts))
+                next_depth = depth + 1
+
+            for cid in (getattr(node, "child_ids", None) or []):
+                child = by_id.get(str(cid))
+                if child is not None:
+                    visit(child, next_depth, name or parent_name)
+
+        for root in roots:
+            visit(root, 0, "")
+
+        meta = await self._page_meta()
+        header = [f"url: {meta['url']}", f"title: {meta['title']}"]
+        if len(lines) >= max_nodes:
+            lines.append(f"... (truncated at {max_nodes} nodes)")
+        return "\n".join(header + lines)
+
+    async def handle_command(self, action: dict[str, Any]) -> dict[str, Any]:
+        cmd = action["cmd"]
+        tab = self._tab()
+
+        if cmd == "goto":
+            url = action["url"]
+            if not url.startswith(("http://", "https://", "about:", "file://", "data:")):
+                url = "https://" + url
+            await tab.get(url)
+            await tab.sleep(0.5)
+            await self._capture_fallback_frame(tab)
+            meta = await self._page_meta()
+            return {"ok": True, **meta}
+
+        if cmd == "back":
+            await tab.back()
+            await tab.sleep(0.3)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "forward":
+            await tab.forward()
+            await tab.sleep(0.3)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "reload":
+            await tab.reload()
+            await tab.sleep(0.4)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "snapshot":
+            max_nodes = int(action.get("maxNodes", 400))
+            snap = await self._build_snapshot(tab, max_nodes)
+            meta = await self._page_meta()
+            return {"ok": True, **meta, "text": snap}
+
+        if cmd == "click":
+            if action.get("ref"):
+                ref = action["ref"].removeprefix("ref/")
+                if ref not in self.ref_map:
+                    raise RuntimeError(f"Unknown ref '{ref}'. Take a fresh snapshot first.")
+                x, y = await self._point_for_backend_node(tab, self.ref_map[ref])
+                await self._dispatch_click(tab, x, y)
+            elif action.get("selector"):
+                elem = await tab.select(action["selector"], timeout=10)
+                await elem.click()
+            elif action.get("text"):
+                elem = await tab.find(action["text"], best_match=True, timeout=10)
+                await elem.click()
+            elif action.get("x") is not None and action.get("y") is not None:
+                await self._dispatch_click(tab, float(action["x"]), float(action["y"]))
+            else:
+                raise RuntimeError("click requires ref, selector, text, or x/y")
+            await tab.sleep(0.3)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "type":
+            text = action["text"]
+            if action.get("ref"):
+                ref = action["ref"].removeprefix("ref/")
+                if ref not in self.ref_map:
+                    raise RuntimeError(f"Unknown ref '{ref}'. Take a fresh snapshot first.")
+                x, y = await self._point_for_backend_node(tab, self.ref_map[ref])
+                await self._dispatch_click(tab, x, y)
+            elif action.get("selector"):
+                elem = await tab.select(action["selector"], timeout=10)
+                await elem.click()
+            if action.get("clear"):
+                await tab.send(
+                    cdp.input_.dispatch_key_event(
+                        type_="rawKeyDown", key="a", code="KeyA", modifiers=2, windows_virtual_key_code=65
+                    )
+                )
+                await tab.send(
+                    cdp.input_.dispatch_key_event(
+                        type_="keyUp", key="a", code="KeyA", modifiers=2, windows_virtual_key_code=65
+                    )
+                )
+                await self._dispatch_key(tab, "Backspace")
+            if text:
+                await tab.send(cdp.input_.insert_text(text=text))
+            if action.get("submit"):
+                await self._dispatch_key(tab, "Enter")
+            await tab.sleep(0.25)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "press":
+            await self._dispatch_key(tab, action["key"])
+            await tab.sleep(0.2)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "scroll":
+            direction = action.get("direction", "down")
+            amount = int(action.get("amount", 500))
+            dx, dy = 0, 0
+            if direction == "down":
+                dy = amount
+            elif direction == "up":
+                dy = -amount
+            elif direction == "right":
+                dx = amount
+            elif direction == "left":
+                dx = -amount
+            await tab.send(
+                cdp.input_.dispatch_mouse_event(
+                    type_="mouseWheel", x=640, y=360, delta_x=dx, delta_y=dy
+                )
+            )
+            await tab.sleep(0.25)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "wait":
+            await tab.sleep(int(action.get("ms", 1000)) / 1000.0)
+            await self._capture_fallback_frame(tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "eval":
+            res = await tab.evaluate(action["expression"], await_promise=True)
+            out = res if isinstance(res, str) else json.dumps(res, default=str)
+            meta = await self._page_meta()
+            return {"ok": True, **meta, "text": (out or "")[:190_000]}
+
+        if cmd == "screenshot":
+            quality = int(action.get("quality", 75))
+            b64 = await tab.send(cdp.page.capture_screenshot(format_="jpeg", quality=quality))
+            raw = base64.b64decode(b64)
+            w, h = jpeg_dimensions(raw)
+            self.shot_counter += 1
+            out_path = self.screenshot_dir / f"shot-{self.shot_counter}-{int(time.time())}.jpg"
+            out_path.write_bytes(raw)
+            os.chmod(out_path, 0o600)
+            meta = await self._page_meta()
+            return {
+                "ok": True,
+                **meta,
+                "screenshot": {
+                    "path": str(out_path),
+                    "mimeType": "image/jpeg",
+                    "width": w,
+                    "height": h,
+                },
+            }
+
+        if cmd == "tabs":
+            tabs_out = []
+            for idx, t in enumerate(self.browser.tabs if self.browser else []):
+                try:
+                    await t.update_target()
+                except Exception:
+                    pass
+                tabs_out.append(
+                    {
+                        "index": idx,
+                        "active": t == tab,
+                        "url": str(getattr(t.target, "url", "") or "")[:2000],
+                        "title": str(getattr(t.target, "title", "") or "")[:300],
+                    }
+                )
+            return {"ok": True, **(await self._page_meta()), "tabs": tabs_out}
+
+        if cmd == "new_tab":
+            assert self.browser is not None
+            url = action.get("url", "about:blank")
+            new_t = await self.browser.get(url, new_tab=True)
+            self.active_tab = new_t
+            self.ref_map.clear()
+            await new_t.sleep(0.3)
+            await self._capture_fallback_frame(new_t)
+            return {"ok": True, **(await self._page_meta())}
+
+        if cmd == "switch_tab":
+            assert self.browser is not None
+            idx = int(action["index"])
+            if idx < 0 or idx >= len(self.browser.tabs):
+                raise RuntimeError(f"Tab index {idx} out of range (0..{len(self.browser.tabs) - 1})")
+            self.active_tab = self.browser.tabs[idx]
+            await self.active_tab.bring_to_front()
+            self.ref_map.clear()
+            await self._capture_fallback_frame(self.active_tab)
+            return {"ok": True, **(await self._page_meta())}
+
+        raise RuntimeError(f"Unknown command: {cmd}")
+
+    async def handle_human_input(self, action: dict[str, Any]) -> dict[str, Any]:
+        kind = action["kind"]
+        tab = self._tab()
+
+        if kind == "click":
+            await self._dispatch_click(
+                tab,
+                float(action["x"]),
+                float(action["y"]),
+                button=str(action.get("button", "left")),
+                click_count=int(action.get("clickCount", 1)),
+            )
+        elif kind == "drag":
+            btn_name = str(action.get("button", "left"))
+            btn = cdp.input_.MouseButton(btn_name)
+            buttons_mask = 1 if btn_name == "left" else (2 if btn_name == "right" else 4)
+            fx, fy = float(action["fromX"]), float(action["fromY"])
+            tx, ty = float(action["toX"]), float(action["toY"])
+            steps = max(2, min(40, int(action.get("steps", 12))))
+            await tab.send(cdp.input_.dispatch_mouse_event(type_="mouseMoved", x=fx, y=fy))
+            await tab.send(
+                cdp.input_.dispatch_mouse_event(
+                    type_="mousePressed", x=fx, y=fy, button=btn, buttons=buttons_mask, click_count=1
+                )
+            )
+            for i in range(1, steps + 1):
+                t = i / steps
+                cx = fx + (tx - fx) * t
+                cy = fy + (ty - fy) * t
+                await tab.send(
+                    cdp.input_.dispatch_mouse_event(
+                        type_="mouseMoved", x=cx, y=cy, button=btn, buttons=buttons_mask
+                    )
+                )
+                await asyncio.sleep(0.015)
+            await tab.send(
+                cdp.input_.dispatch_mouse_event(
+                    type_="mouseReleased", x=tx, y=ty, button=btn, buttons=0, click_count=1
+                )
+            )
+        elif kind == "wheel":
+            await tab.send(
+                cdp.input_.dispatch_mouse_event(
+                    type_="mouseWheel",
+                    x=float(action["x"]),
+                    y=float(action["y"]),
+                    delta_x=float(action["deltaX"]),
+                    delta_y=float(action["deltaY"]),
+                )
+            )
+        elif kind == "text":
+            await tab.send(cdp.input_.insert_text(text=str(action["text"])))
+            if action.get("submit"):
+                await self._dispatch_key(tab, "Enter")
+        elif kind == "key":
+            await self._dispatch_key(tab, str(action["key"]))
+        elif kind == "goto":
+            url = str(action["url"])
+            if not url.startswith(("http://", "https://", "about:", "file://", "data:")):
+                url = "https://" + url
+            await tab.get(url)
+        elif kind == "back":
+            await tab.back()
+        elif kind == "forward":
+            await tab.forward()
+        elif kind == "reload":
+            await tab.reload()
+        else:
+            raise RuntimeError(f"Unknown human input kind: {kind}")
+
+        await tab.sleep(0.1)
+        await self._capture_fallback_frame(tab)
+        return {"ok": True, **(await self._page_meta())}
+
+
+async def serve(worker: SessionWorker) -> None:
+    write_lock = asyncio.Lock()
+
+    async def send(obj: dict[str, Any]) -> None:
+        line = json.dumps(obj, separators=(",", ":")) + "\n"
+        async with write_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    meta = await worker.start()
+    await send({"event": "ready", **meta})
+
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    protocol = asyncio.StreamReaderProtocol(reader)
+    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+    cmd_lock = asyncio.Lock()
+
+    async def dispatch_req(req: dict[str, Any]) -> None:
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+        try:
+            if method == "preview":
+                result = await worker.handle_preview(params)
+            elif method == "command":
+                async with cmd_lock:
+                    result = await worker.handle_command(params)
+            elif method == "humanInput":
+                async with cmd_lock:
+                    result = await worker.handle_human_input(params)
+            elif method == "close":
+                await worker.stop()
+                await send({"id": req_id, "result": None})
+                os._exit(0)
+            else:
+                raise RuntimeError(f"Unknown method: {method}")
+            await send({"id": req_id, "result": result})
+        except Exception as exc:
+            await send({"id": req_id, "error": str(exc)})
+
+    tasks: set[asyncio.Task[Any]] = set()
+    try:
+        while True:
+            raw = await reader.readline()
+            if not raw:
+                break
+            try:
+                req = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                log(f"invalid JSON request: {exc}")
+                continue
+            task = asyncio.create_task(dispatch_req(req))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+    finally:
+        for t in list(tasks):
+            t.cancel()
+        await worker.stop()
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--chrome-path", required=True)
+    p.add_argument("--user-data-dir", required=True)
+    p.add_argument("--screenshot-dir", required=True)
+    p.add_argument("--ignore-gpu-blocklist", action="store_true")
+    args = p.parse_args()
+
+    worker = SessionWorker(
+        chrome_path=args.chrome_path,
+        user_data_dir=args.user_data_dir,
+        screenshot_dir=args.screenshot_dir,
+        ignore_gpu_blocklist=args.ignore_gpu_blocklist,
+    )
+    asyncio.run(serve(worker))
+
+
+if __name__ == "__main__":
+    main()
+`;

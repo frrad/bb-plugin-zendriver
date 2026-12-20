@@ -1,0 +1,54 @@
+---
+name: zendriver
+description: Control stealth headed Google Chrome browser sessions via Zendriver + Xvfb, with persistent profiles, accessibility snapshots, screenshots, and optional human takeover.
+---
+
+Use `bb zendriver` to browse and automate web pages in a stealth headed Google Chrome session running inside `Xvfb` on the host machine.
+
+## Opening a session
+
+```sh
+bb zendriver open --json
+bb zendriver open --url "https://example.com" --json
+bb zendriver open --profile work --json
+bb zendriver open --ephemeral --json
+```
+
+* By default, sessions use the persistent `default` profile so logins and cookies survive across sessions and threads. Only one active session may hold a given persistent profile at a time; use `--ephemeral` or `--profile <name>` when you need a second concurrent session.
+* `open` returns `id` (the session UUID) and `previewDirective`, e.g. `::zendriver-preview{session="<uuid>"}`. Copy `previewDirective` into your next response **exactly once** as a standalone line (no backticks or code fence) so the user gets a passive live preview in chat with an optional **Take over** button.
+
+## Inspect, act, verify loop
+
+```sh
+bb zendriver goto <session-id> "https://example.com"
+bb zendriver snapshot <session-id>
+bb zendriver click <session-id> e3
+bb zendriver type <session-id> "hello@example.com" --ref e1 --clear --submit
+bb zendriver press <session-id> Enter
+bb zendriver scroll <session-id> --direction down --amount 600
+bb zendriver screenshot <session-id> --json
+```
+
+* Prefer `snapshot` (compact accessibility tree with `e1`, `e2`, … refs) over screenshots for routine navigation and form filling. Take a fresh `snapshot` after navigation or major DOM changes before using refs.
+* `click` also accepts `--selector "<css>"`, `--text "<visible text>"`, or `--x <n> --y <n>` when a ref isn't available.
+* `screenshot` saves a JPEG in session temporary storage on the browser host and returns `{ hostId, screenshot: { path, mimeType, width, height } }`. Use your image-reading tool on `path` when on the same host.
+* Use `tabs`, `new-tab`, and `switch-tab` to manage multiple tabs.
+
+## Human takeover
+
+* The user's inline preview is passive by default. If you hit a login, 2FA, or manual verification step, ask the user to expand the preview card and click **Take over**.
+* While **Take over** is active, CLI actions return `human_control_active` so you never fight the user's taps/clicks. Wait for the user to finish and click **Hand back to agent**, then continue.
+
+## Cleanup
+
+Always close sessions when finished so Chrome, `Xvfb`, and the profile lock are released:
+
+```sh
+bb zendriver close <session-id>
+```
+
+## Host requirements
+
+* Official **Google Chrome** (`google-chrome-stable` / `google-chrome` on Linux, `Google Chrome.app` on macOS) or an explicit `browserPath` plugin setting.
+* **`Xvfb`** on Linux (`sudo apt install -y xvfb`).
+* **Python 3** (and optionally `uv`) on the browser host; the first `open` creates a plugin-owned venv with `zendriver`.
