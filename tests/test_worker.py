@@ -206,6 +206,21 @@ class WorkerUnitTests(unittest.TestCase):
         )
         self.assertEqual(res.get("copiedText"), "copied value")
 
+    def test_build_browser_args_gpu_detection(self) -> None:
+        with_gpu = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=True, has_dri=True)
+        self.assertIn("--ignore-gpu-blocklist", with_gpu)
+        self.assertIn("--use-gl=angle", with_gpu)
+        self.assertIn("--use-angle=gl-egl", with_gpu)
+
+        no_gpu = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=True, has_dri=False)
+        self.assertIn("--ignore-gpu-blocklist", no_gpu)
+        self.assertNotIn("--use-gl=angle", no_gpu)
+        self.assertNotIn("--use-angle=gl-egl", no_gpu)
+
+        disabled = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=False, has_dri=True)
+        self.assertNotIn("--ignore-gpu-blocklist", disabled)
+        self.assertNotIn("--use-gl=angle", disabled)
+
 
 if __name__ == "__main__":
     unittest.main()
