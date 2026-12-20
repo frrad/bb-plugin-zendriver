@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.1.4";
+export const WORKER_VERSION = "0.1.5";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -220,6 +220,33 @@ def ax_str(val: Any) -> str:
     return str(val).strip()
 
 
+def _has_dri_render_node(dri_dir: Path = Path("/dev/dri")) -> bool:
+    """Return True if a readable+writable Linux DRI render node exists."""
+    if sys.platform != "linux" or not dri_dir.is_dir():
+        return False
+    try:
+        for node in sorted(dri_dir.glob("renderD*")):
+            if os.access(node, os.R_OK | os.W_OK):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _build_browser_args(ignore_gpu_blocklist: bool, has_dri: bool | None = None) -> list[str]:
+    """Build Chrome launch args, enabling hardware ANGLE EGL on Linux when DRI is accessible."""
+    browser_args = [
+        "--window-size=1280,720",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if ignore_gpu_blocklist:
+        browser_args.append("--ignore-gpu-blocklist")
+        if has_dri if has_dri is not None else _has_dri_render_node():
+            browser_args.extend(["--use-gl=angle", "--use-angle=gl-egl"])
+    return browser_args
+
+
 class SessionWorker:
     def __init__(
         self,
@@ -248,13 +275,7 @@ class SessionWorker:
         self.screencast_handler_tabs: set[str] = set()
 
     async def start(self) -> dict[str, Any]:
-        browser_args = [
-            "--window-size=1280,720",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ]
-        if self.ignore_gpu_blocklist:
-            browser_args.append("--ignore-gpu-blocklist")
+        browser_args = _build_browser_args(self.ignore_gpu_blocklist)
 
         self.browser = await zd.start(
             headless=False,
