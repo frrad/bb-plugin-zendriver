@@ -13,11 +13,10 @@ import {
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { appRpcContract } from "./server";
-import {
-  DIRECTIVE_NAME,
-  type HumanInputAction,
-  type PreviewFrame,
-  type SessionInfo,
+import type {
+  HumanInputAction,
+  PreviewFrame,
+  SessionInfo,
 } from "./src/contract";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,6 +30,8 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { cn } from "@/lib/utils";
+
+const DIRECTIVE_NAME = "zendriver-preview";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
