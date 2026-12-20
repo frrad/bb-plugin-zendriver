@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.1.2";
+export const WORKER_VERSION = "0.1.3";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -496,6 +496,22 @@ class SessionWorker:
         has_shortcut_mod = bool(resolved_mods & (1 | 2 | 4))
         emit_text = "" if has_shortcut_mod else resolved_text
 
+        # Map standard Ctrl editing shortcuts to CDP editing commands so Chromium
+        # actually executes selectAll / copy / cut / undo / redo over raw CDP.
+        cdp_commands: list[str] | None = None
+        if (resolved_mods & 2) and not (resolved_mods & 1):
+            low = resolved_key.lower()
+            if low == "a":
+                cdp_commands = ["selectAll"]
+            elif low == "c":
+                cdp_commands = ["copy"]
+            elif low == "x":
+                cdp_commands = ["cut"]
+            elif low == "z":
+                cdp_commands = ["redo"] if (resolved_mods & 8) else ["undo"]
+            elif low == "y":
+                cdp_commands = ["redo"]
+
         hold_s = (
             max(0.005, min(5.0, float(hold_ms) / 1000.0))
             if hold_ms is not None
@@ -512,6 +528,7 @@ class SessionWorker:
                 native_virtual_key_code=vk,
                 text=emit_text or None,
                 unmodified_text=emit_text or None,
+                commands=cdp_commands,
             )
         )
         if emit_text:
@@ -915,7 +932,27 @@ class SessionWorker:
                 )
             )
         elif kind == "text":
-            await tab.send(cdp.input_.insert_text(text=str(action["text"])))
+            text_val = str(action["text"])
+            keystrokes = action.get("keystrokes")
+            if action.get("instant"):
+                await tab.send(cdp.input_.insert_text(text=text_val))
+            elif isinstance(keystrokes, list) and len(keystrokes) > 0:
+                for idx, ks in enumerate(keystrokes):
+                    if idx > 0:
+                        delay_ms = float(ks.get("delayMs", 0))
+                        if delay_ms > 0:
+                            await asyncio.sleep(min(0.6, delay_ms / 1000.0))
+                    raw_hold = ks.get("holdMs")
+                    await self._dispatch_key(
+                        tab,
+                        str(ks["key"]),
+                        code=str(ks.get("code") or ""),
+                        text=ks.get("text"),
+                        modifiers=int(ks.get("modifiers") or 0),
+                        hold_ms=float(raw_hold) if raw_hold is not None else None,
+                    )
+            else:
+                await self._type_human(tab, text_val)
             if action.get("submit"):
                 await self._dispatch_key(tab, "Enter")
         elif kind == "key":

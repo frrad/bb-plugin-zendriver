@@ -18,6 +18,7 @@ import type { appRpcContract } from "./server";
 import type {
   HumanInputAction,
   PreviewFrame,
+  RecordedKeystroke,
   SessionInfo,
 } from "./src/contract";
 import { Button } from "@/components/ui/button";
@@ -434,6 +435,10 @@ function OverlayBody({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const draftKeystrokesRef = useRef<
+    Array<RecordedKeystroke & { downAt: number }>
+  >([]);
+  const draftHasPasteRef = useRef(false);
   const mouseDragRef = useRef<{
     startX: number;
     startY: number;
@@ -768,8 +773,22 @@ function OverlayBody({
     if (!text) return;
     e.preventDefault();
     e.stopPropagation();
-    void sendInput({ kind: "text", text, submit: false });
+    void sendInput({ kind: "text", text, submit: false, instant: true });
   };
+
+  useEffect(() => {
+    if (!interactive || !open) return;
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (document.activeElement !== viewportRef.current) return;
+      const text = e.clipboardData?.getData("text");
+      if (!text) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void sendInput({ kind: "text", text, submit: false, instant: true });
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [interactive, open, sendInput]);
 
   const handleNavigate = (e: FormEvent) => {
     e.preventDefault();
@@ -778,12 +797,90 @@ function OverlayBody({
     void sendInput({ kind: "goto", url: next });
   };
 
+  const handleDraftKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.key === "Process" || e.key === "Dead") {
+      return;
+    }
+    if (
+      e.key === "Enter" ||
+      e.key === "Shift" ||
+      e.key === "Control" ||
+      e.key === "Alt" ||
+      e.key === "Meta" ||
+      e.key === "CapsLock"
+    ) {
+      return;
+    }
+    const lower = e.key.toLowerCase();
+    // If user uses shortcut editing (paste/cut/undo/select-all) inside the draft box,
+    // fall back to natural human-paced typing of the final draft text on submit.
+    if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+      if (lower === "v" || lower === "x" || lower === "z" || lower === "y" || lower === "a") {
+        draftHasPasteRef.current = true;
+      }
+      return;
+    }
+    if (draftKeystrokesRef.current.length >= 512) {
+      draftHasPasteRef.current = true;
+      return;
+    }
+
+    const now = performance.now();
+    const prev = draftKeystrokesRef.current[draftKeystrokesRef.current.length - 1];
+    const delayMs = prev ? Math.round(Math.max(0, Math.min(600, now - prev.downAt))) : 0;
+    const modifiers = (e.altKey ? 1 : 0) | (e.shiftKey ? 8 : 0);
+    const text = !e.altKey && e.key.length === 1 ? e.key : undefined;
+
+    draftKeystrokesRef.current.push({
+      key: e.key,
+      code: e.code || undefined,
+      text,
+      modifiers,
+      delayMs,
+      downAt: now,
+    });
+  };
+
+  const handleDraftKeyUp = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    const list = draftKeystrokesRef.current;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const item = list[i];
+      if (item && item.holdMs === undefined && (item.code === e.code || item.key === e.key)) {
+        item.holdMs = Math.round(Math.max(10, Math.min(1000, performance.now() - item.downAt)));
+        break;
+      }
+    }
+  };
+
   const handleSendText = (e: FormEvent) => {
     e.preventDefault();
     if (!textDraft) return;
     const payload = textDraft;
+    const recorded = draftKeystrokesRef.current;
+    const hadPasteOrShortcut = draftHasPasteRef.current;
+    draftKeystrokesRef.current = [];
+    draftHasPasteRef.current = false;
     setTextDraft("");
-    void sendInput({ kind: "text", text: payload, submit: false });
+
+    if (!hadPasteOrShortcut && recorded.length > 0) {
+      const keystrokes: RecordedKeystroke[] = recorded.map(
+        ({ downAt: _downAt, ...ks }) => ks,
+      );
+      void sendInput({
+        kind: "text",
+        text: payload,
+        submit: false,
+        instant: false,
+        keystrokes,
+      });
+    } else {
+      void sendInput({
+        kind: "text",
+        text: payload,
+        submit: false,
+        instant: false,
+      });
+    }
   };
 
   const title = displayTitle(frame);
@@ -987,8 +1084,20 @@ function OverlayBody({
           <form onSubmit={handleSendText} className="flex items-center gap-1.5">
             <Input
               value={textDraft}
-              onChange={(e) => setTextDraft(e.target.value)}
-              placeholder="Fallback: mobile keyboard, autofill, or bulk paste (desktop can type directly on the page)…"
+              onChange={(e) => {
+                const next = e.target.value;
+                setTextDraft(next);
+                if (next === "") {
+                  draftKeystrokesRef.current = [];
+                  draftHasPasteRef.current = false;
+                }
+              }}
+              onKeyDown={handleDraftKeyDown}
+              onKeyUp={handleDraftKeyUp}
+              onPaste={() => {
+                draftHasPasteRef.current = true;
+              }}
+              placeholder="Fallback: mobile keyboard, autofill, or typed replay (desktop can type directly on the page)…"
               className="h-9 min-w-0 flex-1 text-sm"
             />
             <Button type="submit" size="sm" className="h-9">
