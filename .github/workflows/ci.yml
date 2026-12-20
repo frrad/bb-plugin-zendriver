@@ -29,7 +29,7 @@ jobs:
       - name: Verify production-only git install build
         run: |
           npm ci --omit=dev --omit=optional --ignore-scripts
-          npx --yes bb-app@0.52.0 plugin build
+          npx --yes --package=bb-app@0.52.0 bb plugin build
 
       - name: Set up uv & Python
         uses: astral-sh/setup-uv@v5
