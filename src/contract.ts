@@ -87,6 +87,7 @@ export const humanInputActionSchema = z.discriminatedUnion("kind", [
       y: z.number().min(0).max(4096),
       button: z.enum(["left", "right", "middle"]).default("left"),
       clickCount: z.number().int().min(1).max(3).default(1),
+      holdMs: z.number().min(0).max(5000).optional(),
     })
     .strict(),
   z
@@ -120,6 +121,10 @@ export const humanInputActionSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("key"),
       key: z.string().min(1).max(64),
+      code: z.string().max(64).optional(),
+      text: z.string().max(32).optional(),
+      modifiers: z.number().int().min(0).max(15).optional(),
+      holdMs: z.number().min(0).max(5000).optional(),
     })
     .strict(),
   z
@@ -164,6 +169,7 @@ export const agentCommandSchema = z.discriminatedUnion("cmd", [
       text: z.string().max(16_000),
       clear: z.boolean().default(false),
       submit: z.boolean().default(false),
+      instant: z.boolean().default(false),
     })
     .strict(),
   z.object({ cmd: z.literal("press"), key: z.string().min(1).max(64) }).strict(),

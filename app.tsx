@@ -5,7 +5,9 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ClipboardEvent as ReactClipboardEvent,
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
@@ -429,7 +431,9 @@ function OverlayBody({
     x2Pct: number;
     y2Pct: number;
   } | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   const mouseDragRef = useRef<{
     startX: number;
     startY: number;
@@ -437,6 +441,7 @@ function OverlayBody({
     startClientY: number;
     x1Pct: number;
     y1Pct: number;
+    downAt: number;
     moved: boolean;
   } | null>(null);
   const touchStartRef = useRef<{
@@ -446,6 +451,7 @@ function OverlayBody({
     clientY: number;
     x1Pct: number;
     y1Pct: number;
+    downAt: number;
     moved: boolean;
   } | null>(null);
 
@@ -471,18 +477,22 @@ function OverlayBody({
   }, [frame?.url]);
 
   const sendInput = useCallback(
-    async (action: HumanInputAction) => {
-      if (!interactive) return;
-      setError(null);
-      try {
-        await rpc.call("humanInput", {
-          threadId: target.threadId,
-          sessionId: target.sessionId,
-          action,
-        });
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
+    (action: HumanInputAction) => {
+      if (!interactive) return Promise.resolve();
+      const next = inputQueueRef.current.then(async () => {
+        setError(null);
+        try {
+          await rpc.call("humanInput", {
+            threadId: target.threadId,
+            sessionId: target.sessionId,
+            action,
+          });
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      });
+      inputQueueRef.current = next.catch(() => {});
+      return next;
     },
     [interactive, rpc, target.sessionId, target.threadId],
   );
@@ -524,6 +534,7 @@ function OverlayBody({
   const handleMouseDown = (e: ReactMouseEvent<HTMLImageElement>) => {
     if (!interactive || e.button !== 0) return;
     e.preventDefault();
+    viewportRef.current?.focus({ preventScroll: true });
     const pt = mapPoint(e.clientX, e.clientY);
     if (!pt) return;
     mouseDragRef.current = {
@@ -533,6 +544,7 @@ function OverlayBody({
       startClientY: e.clientY,
       x1Pct: pt.xPct,
       y1Pct: pt.yPct,
+      downAt: performance.now(),
       moved: false,
     };
   };
@@ -576,6 +588,9 @@ function OverlayBody({
         steps: 12,
       });
     } else {
+      const holdMs = Math.round(
+        Math.max(10, Math.min(2000, performance.now() - drag.downAt)),
+      );
       setTapDot({ xPct: pt.xPct, yPct: pt.yPct });
       window.setTimeout(() => setTapDot(null), 350);
       void sendInput({
@@ -584,6 +599,7 @@ function OverlayBody({
         y: pt.y,
         button: "left",
         clickCount: 1,
+        holdMs,
       });
     }
   };
@@ -619,6 +635,7 @@ function OverlayBody({
       clientY: t.clientY,
       x1Pct: pt.xPct,
       y1Pct: pt.yPct,
+      downAt: performance.now(),
       moved: false,
     };
   };
@@ -674,6 +691,9 @@ function OverlayBody({
       }
     } else {
       e.preventDefault();
+      const holdMs = Math.round(
+        Math.max(10, Math.min(2000, performance.now() - start.downAt)),
+      );
       setTapDot({ xPct: pt.xPct, yPct: pt.yPct });
       window.setTimeout(() => setTapDot(null), 350);
       void sendInput({
@@ -682,8 +702,73 @@ function OverlayBody({
         y: pt.y,
         button: "left",
         clickCount: 1,
+        holdMs,
       });
     }
+  };
+
+  const handleViewportKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!interactive) return;
+    if (e.nativeEvent.isComposing || e.key === "Process" || e.key === "Dead") {
+      return;
+    }
+    // Ignore bare modifier presses
+    if (
+      e.key === "Shift" ||
+      e.key === "Control" ||
+      e.key === "Alt" ||
+      e.key === "Meta" ||
+      e.key === "CapsLock"
+    ) {
+      return;
+    }
+    // Let Escape close the dialog (use the Esc button below to send Escape to Chrome)
+    if (e.key === "Escape") return;
+
+    const lower = e.key.toLowerCase();
+    // Let Cmd/Ctrl+V trigger onPaste so the user's local clipboard is pasted into Chrome
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && lower === "v") {
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    let modifiers =
+      (e.altKey ? 1 : 0) |
+      (e.ctrlKey ? 2 : 0) |
+      (e.metaKey ? 4 : 0) |
+      (e.shiftKey ? 8 : 0);
+
+    // Map macOS Cmd+A/C/X/Z/Y to Ctrl for Linux Chrome editing shortcuts
+    if (
+      e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (lower === "a" || lower === "c" || lower === "x" || lower === "z" || lower === "y")
+    ) {
+      modifiers = (modifiers & ~4) | 2;
+    }
+
+    const hasShortcutMod = Boolean(modifiers & (1 | 2 | 4));
+    const text = !hasShortcutMod && e.key.length === 1 ? e.key : undefined;
+
+    void sendInput({
+      kind: "key",
+      key: e.key,
+      code: e.code || undefined,
+      text,
+      modifiers,
+    });
+  };
+
+  const handleViewportPaste = (e: ReactClipboardEvent<HTMLDivElement>) => {
+    if (!interactive) return;
+    const text = e.clipboardData?.getData("text");
+    if (!text) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void sendInput({ kind: "text", text, submit: false });
   };
 
   const handleNavigate = (e: FormEvent) => {
@@ -823,9 +908,18 @@ function OverlayBody({
 
       {/* Live browser viewport */}
       <div
+        ref={viewportRef}
+        tabIndex={interactive ? 0 : -1}
+        aria-label={
+          interactive
+            ? "Interactive Chrome viewport — click to focus and type directly"
+            : "Live Chrome viewport"
+        }
+        onKeyDown={handleViewportKeyDown}
+        onPaste={handleViewportPaste}
         className={cn(
-          "relative mx-auto w-full overflow-auto rounded-md border border-border bg-background",
-          interactive && "ring-2 ring-amber-500/40",
+          "relative mx-auto w-full overflow-auto rounded-md border border-border bg-background focus:outline-none",
+          interactive && "ring-2 ring-amber-500/40 focus:ring-amber-500",
         )}
         style={{ maxHeight: interactive ? "62dvh" : "76dvh" }}
       >
@@ -894,7 +988,7 @@ function OverlayBody({
             <Input
               value={textDraft}
               onChange={(e) => setTextDraft(e.target.value)}
-              placeholder="Type into focused field (works with phone keyboard & autofill)…"
+              placeholder="Fallback: mobile keyboard, autofill, or bulk paste (desktop can type directly on the page)…"
               className="h-9 min-w-0 flex-1 text-sm"
             />
             <Button type="submit" size="sm" className="h-9">

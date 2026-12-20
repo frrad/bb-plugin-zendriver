@@ -30,7 +30,10 @@ bb zendriver screenshot <session-id> --json
 ```
 
 * Prefer `snapshot` (compact accessibility tree with `e1`, `e2`, … refs) over screenshots for routine navigation and form filling. Take a fresh `snapshot` after navigation or major DOM changes before using refs.
-* `click` also accepts `--selector "<css>"`, `--text "<visible text>"`, or `--x <n> --y <n>` when a ref isn't available.
+* **Prefer realistic input modes** (especially on login, checkout, or bot-sensitive sites):
+  * Prefer `click <id> <ref>` or `click <id> --x <n> --y <n>`, which dispatch real CDP mouse events with button state and human-like hold timing. Fall back to `--selector "<css>"` or `--text "<visible text>"` only when a ref isn't available (they use synthetic JS `.click()`).
+  * `type` dispatches realistic keystroke-by-keystroke CDP key events with human-like timing by default. Only pass `--instant` when pasting large blocks of text or as a fallback if keystroke typing doesn't register.
+  * Prefer clicking visible buttons via ref or `press <id> Enter` over JS `eval` form submission.
 * `screenshot` saves a JPEG in session temporary storage on the browser host and returns `{ hostId, screenshot: { path, mimeType, width, height } }`. Use your image-reading tool on `path` when on the same host.
 * Use `tabs`, `new-tab`, and `switch-tab` to manage multiple tabs.
 

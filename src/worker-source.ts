@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.1.1";
+export const WORKER_VERSION = "0.1.2";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -12,7 +12,9 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import os
+import random
 import struct
 import sys
 import time
@@ -89,6 +91,90 @@ KEY_MAP: dict[str, tuple[str, str, int, str]] = {
     "PageUp": ("PageUp", "PageUp", 33, ""),
     "PageDown": ("PageDown", "PageDown", 34, ""),
 }
+
+# Printable ASCII -> (code, windows_virtual_key_code, needs_shift) for US QWERTY
+_PUNCT_MAP: dict[str, tuple[str, int, bool]] = {
+    " ": ("Space", 32, False),
+    "-": ("Minus", 189, False),
+    "_": ("Minus", 189, True),
+    "=": ("Equal", 187, False),
+    "+": ("Equal", 187, True),
+    "[": ("BracketLeft", 219, False),
+    "{": ("BracketLeft", 219, True),
+    "]": ("BracketRight", 221, False),
+    "}": ("BracketRight", 221, True),
+    "\\": ("Backslash", 220, False),
+    "|": ("Backslash", 220, True),
+    ";": ("Semicolon", 186, False),
+    ":": ("Semicolon", 186, True),
+    "'": ("Quote", 222, False),
+    '"': ("Quote", 222, True),
+    chr(96): ("Backquote", 192, False),
+    "~": ("Backquote", 192, True),
+    ",": ("Comma", 188, False),
+    "<": ("Comma", 188, True),
+    ".": ("Period", 190, False),
+    ">": ("Period", 190, True),
+    "/": ("Slash", 191, False),
+    "?": ("Slash", 191, True),
+    "!": ("Digit1", 49, True),
+    "@": ("Digit2", 50, True),
+    "#": ("Digit3", 51, True),
+    "$": ("Digit4", 52, True),
+    "%": ("Digit5", 53, True),
+    "^": ("Digit6", 54, True),
+    "&": ("Digit7", 55, True),
+    "*": ("Digit8", 56, True),
+    "(": ("Digit9", 57, True),
+    ")": ("Digit0", 48, True),
+}
+
+
+def _resolve_char_key(ch: str) -> tuple[str, str, int, int] | None:
+    """Resolve a single printable ASCII character to (key, code, vk, modifiers)."""
+    if "a" <= ch <= "z":
+        return ch, f"Key{ch.upper()}", ord(ch.upper()), 0
+    if "A" <= ch <= "Z":
+        return ch, f"Key{ch}", ord(ch), 8  # Shift
+    if "0" <= ch <= "9":
+        return ch, f"Digit{ch}", ord(ch), 0
+    if ch in _PUNCT_MAP:
+        code, vk, shifted = _PUNCT_MAP[ch]
+        return ch, code, vk, 8 if shifted else 0
+    return None
+
+
+def _sample_lognormal_s(median_ms: float, sigma: float, lo_ms: float, hi_ms: float) -> float:
+    """Sample a positive duration (in seconds) from a clamped log-normal distribution."""
+    ms = random.lognormvariate(math.log(median_ms), sigma)
+    return max(lo_ms, min(hi_ms, ms)) / 1000.0
+
+
+def _sample_click_hold_s() -> float:
+    """Typical human mouse click hold duration (~68ms median, log-normal)."""
+    return _sample_lognormal_s(68.0, 0.32, 28.0, 165.0)
+
+
+def _sample_key_hold_s() -> float:
+    """Typical human key hold duration (~78ms median, Dhakal et al. 136M Keystrokes)."""
+    return _sample_lognormal_s(78.0, 0.28, 30.0, 155.0)
+
+
+def _sample_iki_s(prev_ch: str, ch: str) -> float:
+    """Sample realistic inter-key interval (seconds) based on character context."""
+    if prev_ch and ch == prev_ch:
+        median = 72.0
+    elif ch == " " or prev_ch == " ":
+        median = 122.0
+    elif ch.isupper() or (ch and not ch.isalnum()):
+        median = 128.0
+    else:
+        median = 102.0
+    delay = _sample_lognormal_s(median, 0.34, 32.0, 310.0)
+    # Occasional brief human hesitation (~4% of keystrokes)
+    if random.random() < 0.04:
+        delay += random.uniform(0.11, 0.28)
+    return delay
 
 
 def log(msg: str) -> None:
@@ -325,63 +411,149 @@ class SessionWorker:
         return {"frame": None}
 
     async def _dispatch_click(
-        self, tab: zd.Tab, x: float, y: float, button: str = "left", click_count: int = 1
+        self,
+        tab: zd.Tab,
+        x: float,
+        y: float,
+        button: str = "left",
+        click_count: int = 1,
+        hold_ms: float | None = None,
     ) -> None:
         btn = cdp.input_.MouseButton(button)
+        buttons_mask = 1 if button == "left" else (2 if button == "right" else 4)
+        hold_s = (
+            max(0.008, min(5.0, float(hold_ms) / 1000.0))
+            if hold_ms is not None
+            else _sample_click_hold_s()
+        )
         await tab.send(cdp.input_.dispatch_mouse_event(type_="mouseMoved", x=x, y=y))
+        if hold_ms is None:
+            await asyncio.sleep(random.uniform(0.012, 0.032))
         await tab.send(
             cdp.input_.dispatch_mouse_event(
-                type_="mousePressed", x=x, y=y, button=btn, click_count=click_count
+                type_="mousePressed",
+                x=x,
+                y=y,
+                button=btn,
+                buttons=buttons_mask,
+                click_count=click_count,
             )
         )
+        await asyncio.sleep(hold_s)
         await tab.send(
             cdp.input_.dispatch_mouse_event(
-                type_="mouseReleased", x=x, y=y, button=btn, click_count=click_count
+                type_="mouseReleased",
+                x=x,
+                y=y,
+                button=btn,
+                buttons=0,
+                click_count=click_count,
             )
         )
 
-    async def _dispatch_key(self, tab: zd.Tab, key_name: str) -> None:
+    async def _dispatch_key(
+        self,
+        tab: zd.Tab,
+        key_name: str,
+        code: str = "",
+        text: str | None = None,
+        modifiers: int = 0,
+        hold_ms: float | None = None,
+    ) -> None:
+        vk = 0
+        resolved_text = ""
+        resolved_code = code
+        resolved_key = key_name
+        resolved_mods = modifiers
+
         if key_name in KEY_MAP:
-            key, code, vk, text = KEY_MAP[key_name]
+            k, c, mapped_vk, mapped_text = KEY_MAP[key_name]
+            resolved_key = k
+            resolved_code = code or c
+            vk = mapped_vk
+            resolved_text = mapped_text if text is None else text
         elif len(key_name) == 1:
-            key = key_name
-            code = f"Key{key_name.upper()}" if key_name.isalpha() else ""
-            vk = ord(key_name.upper())
-            text = key_name
+            char_info = _resolve_char_key(key_name)
+            if char_info is not None:
+                k, c, mapped_vk, char_mods = char_info
+                resolved_key = k
+                resolved_code = code or c
+                vk = mapped_vk
+                resolved_mods = modifiers | char_mods
+                resolved_text = key_name if text is None else text
+            else:
+                resolved_key = key_name
+                resolved_code = code
+                vk = ord(key_name.upper()) if ord(key_name) < 128 else 0
+                resolved_text = key_name if text is None else text
         else:
-            key, code, vk, text = key_name, key_name, 0, ""
+            resolved_key = key_name
+            resolved_code = code or key_name
+            vk = 0
+            resolved_text = "" if text is None else text
+
+        # Don't emit text/char when Ctrl (2), Alt (1), or Meta (4) shortcut modifiers are active
+        has_shortcut_mod = bool(resolved_mods & (1 | 2 | 4))
+        emit_text = "" if has_shortcut_mod else resolved_text
+
+        hold_s = (
+            max(0.005, min(5.0, float(hold_ms) / 1000.0))
+            if hold_ms is not None
+            else _sample_key_hold_s()
+        )
 
         await tab.send(
             cdp.input_.dispatch_key_event(
                 type_="rawKeyDown",
-                key=key,
-                code=code,
+                key=resolved_key,
+                code=resolved_code,
+                modifiers=resolved_mods,
                 windows_virtual_key_code=vk,
                 native_virtual_key_code=vk,
-                text=text or None,
-                unmodified_text=text or None,
+                text=emit_text or None,
+                unmodified_text=emit_text or None,
             )
         )
-        if text:
+        if emit_text:
             await tab.send(
                 cdp.input_.dispatch_key_event(
                     type_="char",
-                    key=key,
-                    code=code,
+                    key=resolved_key,
+                    code=resolved_code,
+                    modifiers=resolved_mods,
                     windows_virtual_key_code=vk,
-                    text=text,
-                    unmodified_text=text,
+                    text=emit_text,
+                    unmodified_text=emit_text,
                 )
             )
+        await asyncio.sleep(hold_s)
         await tab.send(
             cdp.input_.dispatch_key_event(
                 type_="keyUp",
-                key=key,
-                code=code,
+                key=resolved_key,
+                code=resolved_code,
+                modifiers=resolved_mods,
                 windows_virtual_key_code=vk,
                 native_virtual_key_code=vk,
             )
         )
+
+    async def _type_human(self, tab: zd.Tab, text: str) -> None:
+        """Type text character-by-character with realistic human keystroke timing."""
+        prev_ch = ""
+        for idx, ch in enumerate(text):
+            if idx > 0:
+                await asyncio.sleep(_sample_iki_s(prev_ch, ch))
+            if ch == "\n":
+                await self._dispatch_key(tab, "Enter")
+            elif ch == "\t":
+                await self._dispatch_key(tab, "Tab")
+            elif _resolve_char_key(ch) is not None:
+                await self._dispatch_key(tab, ch)
+            else:
+                # Non-ASCII / emoji fallback
+                await tab.send(cdp.input_.insert_text(text=ch))
+            prev_ch = ch
 
     async def _point_for_backend_node(self, tab: zd.Tab, backend_node_id: int) -> tuple[float, float]:
         bnid = cdp.dom.BackendNodeId(backend_node_id)
@@ -581,7 +753,10 @@ class SessionWorker:
                 )
                 await self._dispatch_key(tab, "Backspace")
             if text:
-                await tab.send(cdp.input_.insert_text(text=text))
+                if action.get("instant"):
+                    await tab.send(cdp.input_.insert_text(text=text))
+                else:
+                    await self._type_human(tab, text)
             if action.get("submit"):
                 await self._dispatch_key(tab, "Enter")
             await tab.sleep(0.25)
@@ -692,12 +867,14 @@ class SessionWorker:
         tab = self._tab()
 
         if kind == "click":
+            raw_hold = action.get("holdMs")
             await self._dispatch_click(
                 tab,
                 float(action["x"]),
                 float(action["y"]),
                 button=str(action.get("button", "left")),
                 click_count=int(action.get("clickCount", 1)),
+                hold_ms=float(raw_hold) if raw_hold is not None else None,
             )
         elif kind == "drag":
             btn_name = str(action.get("button", "left"))
@@ -742,7 +919,15 @@ class SessionWorker:
             if action.get("submit"):
                 await self._dispatch_key(tab, "Enter")
         elif kind == "key":
-            await self._dispatch_key(tab, str(action["key"]))
+            raw_hold = action.get("holdMs")
+            await self._dispatch_key(
+                tab,
+                str(action["key"]),
+                code=str(action.get("code") or ""),
+                text=action.get("text"),
+                modifiers=int(action.get("modifiers") or 0),
+                hold_ms=float(raw_hold) if raw_hold is not None else 18.0,
+            )
         elif kind == "goto":
             url = str(action["url"])
             if not url.startswith(("http://", "https://", "about:", "file://", "data:")):
@@ -757,7 +942,7 @@ class SessionWorker:
         else:
             raise RuntimeError(f"Unknown human input kind: {kind}")
 
-        await tab.sleep(0.1)
+        await tab.sleep(0.02 if kind == "key" else 0.1)
         await self._capture_fallback_frame(tab)
         return {"ok": True, **(await self._page_meta())}
 

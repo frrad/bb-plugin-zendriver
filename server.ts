@@ -618,23 +618,33 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
             selector: { type: "string", description: "CSS selector to focus first" },
             clear: { type: "boolean", description: "Select-all and clear before typing" },
             submit: { type: "boolean", description: "Press Enter after typing" },
+            instant: {
+              type: "boolean",
+              description: "Insert text in one shot via CDP insertText instead of realistic keystrokes",
+            },
             thread: threadOpt,
             json: jsonOpt,
           },
           async run(input, ctx) {
             const threadId = resolveThreadId(input.options.thread, ctx);
+            const text = input.positionals.text;
+            const instant = Boolean(input.options.instant);
+            const timeoutMs = instant
+              ? 30_000
+              : Math.min(120_000, Math.max(30_000, text.length * 250 + 10_000));
             const res = await runAgentAction(
               threadId,
               input.positionals["session-id"],
               {
                 cmd: "type",
-                text: input.positionals.text,
+                text,
                 ...(input.options.ref ? { ref: input.options.ref } : {}),
                 ...(input.options.selector ? { selector: input.options.selector } : {}),
                 clear: Boolean(input.options.clear),
                 submit: Boolean(input.options.submit),
+                instant,
               },
-              30_000,
+              timeoutMs,
               ctx.signal,
             );
             return { exitCode: 0, stdout: formatOutput(res, input.options.json) };
