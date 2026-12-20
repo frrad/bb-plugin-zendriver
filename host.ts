@@ -527,8 +527,8 @@ export default experimental_defineHostEntry({
       if (!session) {
         throw new Error("Session is not running on this host.");
       }
-      const res = await sendWorkerRpc(session, "humanInput", action, 15_000);
-      return res as { ok: boolean; url: string; title: string };
+      const res = await sendWorkerRpc(session, "humanInput", action, 45_000);
+      return res as { ok: boolean; url: string; title: string; copiedText?: string };
     },
 
     async preview({ sessionId, afterSequence, waitMs, size }) {

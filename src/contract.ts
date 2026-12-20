@@ -79,6 +79,19 @@ export const actionResultSchema = z
 
 export type ActionResult = z.infer<typeof actionResultSchema>;
 
+export const recordedKeystrokeSchema = z
+  .object({
+    key: z.string().min(1).max(64),
+    code: z.string().max(64).optional(),
+    text: z.string().max(32).optional(),
+    modifiers: z.number().int().min(0).max(15).optional(),
+    delayMs: z.number().min(0).max(2000),
+    holdMs: z.number().min(0).max(2000).optional(),
+  })
+  .strict();
+
+export type RecordedKeystroke = z.infer<typeof recordedKeystrokeSchema>;
+
 export const humanInputActionSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -87,6 +100,7 @@ export const humanInputActionSchema = z.discriminatedUnion("kind", [
       y: z.number().min(0).max(4096),
       button: z.enum(["left", "right", "middle"]).default("left"),
       clickCount: z.number().int().min(1).max(3).default(1),
+      holdMs: z.number().min(0).max(5000).optional(),
     })
     .strict(),
   z
@@ -114,12 +128,18 @@ export const humanInputActionSchema = z.discriminatedUnion("kind", [
       kind: z.literal("text"),
       text: z.string().min(1).max(4096),
       submit: z.boolean().default(false),
+      instant: z.boolean().default(false),
+      keystrokes: z.array(recordedKeystrokeSchema).max(512).optional(),
     })
     .strict(),
   z
     .object({
       kind: z.literal("key"),
       key: z.string().min(1).max(64),
+      code: z.string().max(64).optional(),
+      text: z.string().max(32).optional(),
+      modifiers: z.number().int().min(0).max(15).optional(),
+      holdMs: z.number().min(0).max(5000).optional(),
     })
     .strict(),
   z
@@ -164,6 +184,7 @@ export const agentCommandSchema = z.discriminatedUnion("cmd", [
       text: z.string().max(16_000),
       clear: z.boolean().default(false),
       submit: z.boolean().default(false),
+      instant: z.boolean().default(false),
     })
     .strict(),
   z.object({ cmd: z.literal("press"), key: z.string().min(1).max(64) }).strict(),
@@ -247,6 +268,7 @@ export const hostContract = defineRpcContract({
         ok: z.boolean(),
         url: z.string().max(2000),
         title: z.string().max(300),
+        copiedText: z.string().max(100_000).optional(),
       })
       .strict(),
   },
@@ -312,6 +334,7 @@ export const appRpcContract = defineRpcContract({
         ok: z.boolean(),
         url: z.string().max(2000),
         title: z.string().max(300),
+        copiedText: z.string().max(100_000).optional(),
       })
       .strict(),
   },
