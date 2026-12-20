@@ -761,8 +761,8 @@ function OverlayBody({
     void sendInput({
       kind: "key",
       key: e.key,
-      code: e.code || undefined,
-      text,
+      ...(e.code ? { code: e.code } : {}),
+      ...(text !== undefined ? { text } : {}),
       modifiers,
     });
   };
@@ -833,8 +833,8 @@ function OverlayBody({
 
     draftKeystrokesRef.current.push({
       key: e.key,
-      code: e.code || undefined,
-      text,
+      ...(e.code ? { code: e.code } : {}),
+      ...(text !== undefined ? { text } : {}),
       modifiers,
       delayMs,
       downAt: now,
