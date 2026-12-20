@@ -30,12 +30,17 @@
   "bbMarketplace": {
     "category": "agents-and-providers"
   },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.1",
     "zod": "^4.6.5"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
+    "bb-app": "0.52.0",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",

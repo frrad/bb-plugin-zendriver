@@ -384,12 +384,13 @@ class SessionWorker:
         )
 
     async def _point_for_backend_node(self, tab: zd.Tab, backend_node_id: int) -> tuple[float, float]:
+        bnid = cdp.dom.BackendNodeId(backend_node_id)
         try:
-            await tab.send(cdp.dom.scroll_into_view_if_needed(backend_node_id=backend_node_id))
+            await tab.send(cdp.dom.scroll_into_view_if_needed(backend_node_id=bnid))
         except Exception:
             pass
         try:
-            box = await tab.send(cdp.dom.get_box_model(backend_node_id=backend_node_id))
+            box = await tab.send(cdp.dom.get_box_model(backend_node_id=bnid))
             quad = box.content
             if quad and len(quad) >= 8:
                 xs = [quad[0], quad[2], quad[4], quad[6]]
@@ -397,7 +398,7 @@ class SessionWorker:
                 return sum(xs) / 4.0, sum(ys) / 4.0
         except Exception:
             pass
-        remote = await tab.send(cdp.dom.resolve_node(backend_node_id=backend_node_id))
+        remote = await tab.send(cdp.dom.resolve_node(backend_node_id=bnid))
         if remote.object_id:
             res = await tab.send(
                 cdp.runtime.call_function_on(
@@ -406,7 +407,7 @@ class SessionWorker:
                     return_by_value=True,
                 )
             )
-            val = res[0].value if res and res[0] else None
+            val = res[0].value if res[0] else None
             if isinstance(val, dict) and "x" in val and "y" in val:
                 return float(val["x"]), float(val["y"])
         raise RuntimeError(f"Could not resolve coordinates for element (backend_node_id={backend_node_id})")

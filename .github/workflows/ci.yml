@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Build BB plugin bundles (dev deps)
+        run: npm run build
+
+      - name: Verify production-only git install build
+        run: |
+          npm ci --omit=dev --omit=optional --ignore-scripts
+          npx --yes bb-app@0.52.0 plugin build
+
+      - name: Set up uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Extract and check embedded Python worker (py_compile + ty)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const ts = fs.readFileSync("src/worker-source.ts", "utf8");
+            const m = ts.match(/export const WORKER_PY = String\.raw`([\s\S]*)`;/);
+            if (!m) throw new Error("Failed to extract WORKER_PY from src/worker-source.ts");
+            fs.writeFileSync("/tmp/zendriver_worker.py", m[1]);
+          '
+          python3 -m py_compile /tmp/zendriver_worker.py
+          uv venv /tmp/zd-ci-venv
+          uv pip install --python /tmp/zd-ci-venv/bin/python zendriver==0.20.1
+          uvx ty check --python /tmp/zd-ci-venv/bin/python /tmp/zendriver_worker.py
