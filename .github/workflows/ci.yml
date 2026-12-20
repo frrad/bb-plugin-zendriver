@@ -23,6 +23,9 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
+      - name: Run unit tests (contract + Python worker)
+        run: npm test
+
       - name: Build BB plugin bundles (dev deps)
         run: npm run build
 

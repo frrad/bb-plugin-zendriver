@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-zendriver",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Stealth headed Google Chrome sessions for BB via Zendriver + Xvfb, with persistent profiles and optional interactive takeover.",
   "repository": {
     "type": "git",
@@ -32,6 +32,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/contract.test.ts && python3 -m unittest discover -s tests -p 'test_*.py'",
     "build": "bb plugin build"
   },
   "dependencies": {
