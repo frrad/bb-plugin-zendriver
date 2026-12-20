@@ -41,21 +41,27 @@ Note: Because `WORKER_PY` is inside a JS `` String.raw`...` `` template literal,
 
 > **Important:** Do **not** run `bb plugin remove zendriver` to switch install sources — removing a plugin deletes its `host-data/profiles/` directory (including saved Chrome logins and cookies).
 
-### Workflow using a `dev` branch (git-installed plugin)
+### Workflow using a `dev` branch (or local path)
 
-1. Create or update a `dev` branch with your changes and push it:
-   ```bash
-   git checkout -B dev
-   git push -u origin dev
-   ```
-2. Point BB at the branch (or update in place if already tracking `main`/`dev`):
-   ```bash
-   # If switching from main/HEAD to dev (or back to main):
-   bb plugin update zendriver --range dev --yes
-   # If already on the target branch:
-   bb plugin update zendriver --yes
-   ```
-   *(If BB refuses a non-semver `--range`, merge to `main` or test on a local-path install in a separate BB instance where `bb plugin dev .` hot-reloads on save.)*
+Because `bb plugin update --range` only accepts semver ranges (not branch names), switching a git-installed plugin from `@HEAD` (`main`) to `@dev` or a local checkout requires a reinstall. Back up `profiles/` first so logins/cookies are preserved:
+
+```bash
+# 1. Push your dev branch
+git checkout -B dev
+git push -u origin dev
+
+# 2. Back up persistent Chrome profiles, switch install source, and restore
+PROFILES_DIR="$(echo ~/.bb-machines/*/plugins/zendriver/host-data/profiles)"
+cp -a "$PROFILES_DIR" /tmp/zendriver-profiles-backup
+bb plugin remove zendriver
+bb plugin install git:https://github.com/frrad/bb-plugin-zendriver.git@dev --yes
+# (Or for instant local rebuilds with `bb plugin dev .`: bb plugin install /home/frederick/bb-plugin-zendriver --yes)
+mkdir -p "$(dirname "$PROFILES_DIR")"
+cp -a /tmp/zendriver-profiles-backup "$PROFILES_DIR"
+rm -rf /tmp/zendriver-profiles-backup
+```
+
+Once installed on `@dev` (or `@main`), subsequent pushes update in place with `bb plugin update zendriver --yes` without touching `profiles/`.
 3. Open a live session in a BB thread and emit the returned `previewDirective` on its own line:
    ```bash
    bb zendriver open --ephemeral --url "https://example.com" --json
