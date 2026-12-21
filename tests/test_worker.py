@@ -85,9 +85,11 @@ WORKER_MOD = _load_worker_module()
 
 
 class FakeTab:
-    def __init__(self, selection_text: str = "") -> None:
+    def __init__(self, selection_text: str = "", challenge: list[Any] | None = None) -> None:
         self.sent: list[dict[str, Any]] = []
         self.selection_text = selection_text
+        # Sequence of probe results returned for CHALLENGE_PROBE_JS (then None forever)
+        self.challenge: list[Any] = list(challenge or [])
         self.target = types.SimpleNamespace(url="https://example.com", title="Example")
 
     async def send(self, cmd: dict[str, Any]) -> Any:
@@ -97,10 +99,16 @@ class FakeTab:
     async def sleep(self, _s: float) -> None:
         return None
 
+    async def get(self, url: str, new_tab: bool = False) -> Any:
+        self.target = types.SimpleNamespace(url=url, title="Example")
+        return self
+
     async def update_target(self) -> None:
         return None
 
-    async def evaluate(self, _expr: str, await_promise: bool = False) -> Any:
+    async def evaluate(self, expr: str, await_promise: bool = False) -> Any:
+        if "/*challenge-probe*/" in expr:
+            return self.challenge.pop(0) if self.challenge else None
         return self.selection_text
 
 
@@ -205,6 +213,39 @@ class WorkerUnitTests(unittest.TestCase):
             w.handle_human_input({"kind": "key", "key": "c", "code": "KeyC", "modifiers": 2})
         )
         self.assertEqual(res.get("copiedText"), "copied value")
+
+    def test_page_meta_reports_anti_bot_challenge(self) -> None:
+        tab = FakeTab(challenge=[{"vendor": "kasada", "status": 429, "bodyLen": 0}])
+        w = self._make_worker(tab)
+        meta = asyncio.run(w._page_meta())
+        self.assertEqual(meta["challenge"], {"vendor": "kasada", "status": 429})
+
+        tab = FakeTab()  # probe returns None -> no challenge key
+        w = self._make_worker(tab)
+        self.assertNotIn("challenge", asyncio.run(w._page_meta()))
+
+    def test_page_meta_tolerates_malformed_probe(self) -> None:
+        tab = FakeTab(challenge=[{"vendor": "cloudflare", "status": "x"}])
+        w = self._make_worker(tab)
+        self.assertEqual(asyncio.run(w._page_meta())["challenge"], {"vendor": "cloudflare", "status": 0})
+
+    def test_goto_waits_for_challenge_to_clear_then_returns_meta(self) -> None:
+        tab = FakeTab(challenge=[{"vendor": "cloudflare", "status": 403, "bodyLen": 0}] * 2)
+        tab.target = types.SimpleNamespace(url="https://example.com/login", title="Example")
+        w = self._make_worker(tab)
+        res = asyncio.run(w.handle_command({"cmd": "goto", "url": "example.com/login"}))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["url"], "https://example.com/login")
+        self.assertNotIn("challenge", res)  # cleared while waiting
+
+    def test_goto_returns_persistent_challenge(self) -> None:
+        tab = FakeTab(challenge=[{"vendor": "kasada", "status": 429, "bodyLen": 0}] * 50)
+        w = self._make_worker(tab)
+        w.challenge_wait_s = 0.0  # do not wait in tests
+        res = asyncio.run(w.handle_command({"cmd": "goto", "url": "https://www.chewy.com/"}))
+        self.assertEqual(res["challenge"], {"vendor": "kasada", "status": 429})
+        # The bounded wait gave up after the first probe.
+        self.assertLess(len(tab.challenge), 50)
 
     def test_build_browser_args_gpu_detection(self) -> None:
         with_gpu = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=True, has_dri=True)

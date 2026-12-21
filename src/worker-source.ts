@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.1.5";
+export const WORKER_VERSION = "0.1.6";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -92,10 +92,48 @@ KEY_MAP: dict[str, tuple[str, str, int, str]] = {
     "PageDown": ("PageDown", "PageDown", 34, ""),
 }
 
+# Probe for anti-bot interstitials (Kasada, Cloudflare, PerimeterX/HUMAN, DataDome, Akamai, captchas).
+# Returns {vendor, status, bodyLen} or null. Evaluated in the page after every navigation.
+CHALLENGE_PROBE_JS = r"""/*challenge-probe*/(() => {
+  try {
+    const nav = performance.getEntriesByType('navigation')[0];
+    const status = nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : 0;
+    const title = (document.title || '').slice(0, 200);
+    const body = document.body ? (document.body.innerText || '').trim() : '';
+    const html = document.documentElement ? document.documentElement.outerHTML.slice(0, 30000) : '';
+    const hay = html + '\n' + title;
+    const q = (sel) => !!document.querySelector(sel);
+    const blocked = status === 401 || status === 403 || status === 429 || status === 503;
+    if ((typeof window.KPSDK !== 'undefined' || /\/ips\.js\?KP_UIDz=/.test(html)) && (blocked || body.length < 80)) {
+      return { vendor: 'kasada', status, bodyLen: body.length };
+    }
+    if (q('#challenge-form') || q('#challenge-stage') || q('#turnstile-wrapper') || /cf-chl|cf_chl|jschl_vc|Just a moment\.\.\.|Checking your browser|Cloudflare Ray ID/i.test(hay)) {
+      return { vendor: 'cloudflare', status, bodyLen: body.length };
+    }
+    if (q('#px-captcha') || /px-captcha|Press\s?&?\s?[Hh]old|PerimeterX/i.test(hay)) {
+      return { vendor: 'perimeterx', status, bodyLen: body.length };
+    }
+    if (/datadome|captcha-delivery|x-dd-b|dd_cookie/i.test(hay)) {
+      return { vendor: 'datadome', status, bodyLen: body.length };
+    }
+    if (/g-recaptcha|recaptcha\/api|hcaptcha\.com|h-captcha|cf-turnstile|challenges\.cloudflare\.com\/turnstile/i.test(hay)) {
+      return { vendor: 'captcha', status, bodyLen: body.length };
+    }
+    if (blocked && /^(Access Denied|Request Blocked|Error 403|Reference #\d+)/m.test(body + '\n' + title)) {
+      return { vendor: 'akamai', status, bodyLen: body.length };
+    }
+    if (blocked && body.length < 80) {
+      return { vendor: 'unknown', status, bodyLen: body.length };
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+})()"""
+
 # Printable ASCII -> (code, windows_virtual_key_code, needs_shift) for US QWERTY
 _PUNCT_MAP: dict[str, tuple[str, int, bool]] = {
     " ": ("Space", 32, False),
-    "-": ("Minus", 189, False),
     "_": ("Minus", 189, True),
     "=": ("Equal", 187, False),
     "+": ("Equal", 187, True),
@@ -270,6 +308,7 @@ class SessionWorker:
         self.frame_seq = 0
         self.latest_frame: dict[str, Any] | None = None
         self.frame_event = asyncio.Event()
+        self.challenge_wait_s = 6.0  # seconds to wait for an auto-resolving challenge
         self.screencast_tab_id: str | None = None
         self.screencast_width: int = 0
         self.screencast_handler_tabs: set[str] = set()
@@ -316,7 +355,43 @@ class SessionWorker:
         except Exception:
             pass
 
-    async def _page_meta(self) -> dict[str, str]:
+    async def _probe_challenge(self, tab: zd.Tab) -> dict[str, Any] | None:
+        try:
+            res = await tab.evaluate(CHALLENGE_PROBE_JS, await_promise=False)
+        except Exception:
+            return None
+        if not isinstance(res, dict) or not res.get("vendor"):
+            return None
+        return res
+
+    async def _detect_challenge(self, tab: zd.Tab) -> dict[str, Any] | None:
+        """Return {vendor, status} when the active page is an anti-bot interstitial."""
+        probe = await self._probe_challenge(tab)
+        if probe is None:
+            return None
+        try:
+            status = int(probe.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        return {"vendor": str(probe["vendor"]), "status": status}
+
+    async def _wait_for_challenge(self, tab: zd.Tab, max_s: float | None = None) -> dict[str, Any]:
+        max_s = self.challenge_wait_s if max_s is None else max_s
+        """Wait briefly for an auto-resolving challenge (e.g. Cloudflare JS check) to clear.
+
+        Challenges that need a human (press-and-hold, checkbox) or that the server refuses
+        to issue (Kasada block) never clear, so the wait is bounded by max_s.
+        """
+        deadline = time.monotonic() + max_s
+        while True:
+            if await self._probe_challenge(tab) is None:
+                break
+            if time.monotonic() >= deadline:
+                break
+            await tab.sleep(0.5)
+        return await self._page_meta()
+
+    async def _page_meta(self) -> dict[str, Any]:
         tab = self._tab()
         url = ""
         title = ""
@@ -337,7 +412,11 @@ class SessionWorker:
                 title = str(await tab.evaluate("document.title", await_promise=False) or "")[:300]
             except Exception:
                 title = ""
-        return {"url": url, "title": title}
+        meta: dict[str, Any] = {"url": url, "title": title}
+        challenge = await self._detect_challenge(tab)
+        if challenge is not None:
+            meta["challenge"] = challenge
+        return meta
 
     async def _capture_fallback_frame(self, tab: zd.Tab) -> None:
         try:
@@ -719,28 +798,27 @@ class SessionWorker:
             if not url.startswith(("http://", "https://", "about:", "file://", "data:")):
                 url = "https://" + url
             await tab.get(url)
-            await tab.sleep(0.5)
+            meta = await self._wait_for_challenge(tab)
             await self._capture_fallback_frame(tab)
-            meta = await self._page_meta()
             return {"ok": True, **meta}
 
         if cmd == "back":
             await tab.back()
-            await tab.sleep(0.3)
+            meta = await self._wait_for_challenge(tab, 3.0)
             await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            return {"ok": True, **meta}
 
         if cmd == "forward":
             await tab.forward()
-            await tab.sleep(0.3)
+            meta = await self._wait_for_challenge(tab, 3.0)
             await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            return {"ok": True, **meta}
 
         if cmd == "reload":
             await tab.reload()
-            await tab.sleep(0.4)
+            meta = await self._wait_for_challenge(tab, 3.0)
             await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            return {"ok": True, **meta}
 
         if cmd == "snapshot":
             max_nodes = int(action.get("maxNodes", 400))

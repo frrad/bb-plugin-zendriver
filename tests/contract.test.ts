@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  actionResultSchema,
   agentCommandSchema,
   appRpcContract,
   hostContract,
@@ -96,5 +97,26 @@ describe("humanInput output schemas", () => {
     const payload = { ok: true, url: "https://example.com", title: "Example", copiedText: "secret" };
     assert.equal(hostContract.humanInput.output.parse(payload).copiedText, "secret");
     assert.equal(appRpcContract.humanInput.output.parse(payload).copiedText, "secret");
+  });
+});
+
+describe("actionResultSchema challenge detection", () => {
+  it("accepts an optional anti-bot challenge with a known vendor", () => {
+    const parsed = actionResultSchema.parse({
+      ok: true,
+      url: "https://www.chewy.com/",
+      title: "",
+      challenge: { vendor: "kasada", status: 429 },
+    });
+    assert.equal(parsed.challenge?.vendor, "kasada");
+    assert.equal(hostContract.command.output.safeParse(parsed).success, true);
+  });
+
+  it("omits challenge on ordinary pages and rejects unknown vendors", () => {
+    assert.equal(actionResultSchema.safeParse({ ok: true, url: "https://example.com", title: "x" }).success, true);
+    assert.equal(
+      actionResultSchema.safeParse({ ok: true, url: "u", title: "", challenge: { vendor: "acme", status: 1 } }).success,
+      false,
+    );
   });
 });

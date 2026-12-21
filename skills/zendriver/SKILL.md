@@ -37,6 +37,14 @@ bb zendriver screenshot <session-id> --json
 * `screenshot` saves a JPEG in session temporary storage on the browser host and returns `{ hostId, screenshot: { path, mimeType, width, height } }`. Use your image-reading tool on `path` when on the same host.
 * Use `tabs`, `new-tab`, and `switch-tab` to manage multiple tabs.
 
+## Anti-bot challenges
+
+Some sites (Chewy/Kasada, Cloudflare, HUMAN/PerimeterX, DataDome, Akamai, CAPTCHAs) greet automation with an interstitial instead of the page. `goto`, `reload`, `snapshot`, and `open --url` report this as a `challenge` field (`{"vendor": "kasada", "status": 429}`) and print a `[anti-bot challenge] ...` banner with vendor-specific guidance; `--json` output includes the same `challenge` object.
+
+* A `challenge` with an empty snapshot/screenshot means **the page did not load**. Do not report it as a blank page or keep reloading; the banner tells you whether waiting, a human (**Take over**), another profile, or another machine (`--machine <name>`) is the way forward.
+* Auto-resolving checks (e.g. Cloudflare's JS challenge) are given a few seconds to clear before the result is returned, so a clean `goto` result means no challenge is pending.
+* Server-side blocks keyed to the browser host's IP or platform (for example Chewy's Kasada block on a Linux/Xvfb host) cannot be solved from inside that session; open the session on a different machine or ask the user to browse it locally.
+
 ## Human takeover
 
 * The user's inline preview is passive by default. If you hit a login, 2FA, or manual verification step, ask the user to expand the preview card and click **Take over**.

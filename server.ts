@@ -13,11 +13,31 @@ import {
   profileNameSchema,
   sessionSchema,
   type AgentCommand,
+  type ChallengeInfo,
+  type ChallengeVendor,
   type SessionInfo,
 } from "./src/contract.js";
 
 const HARD_CAP_MS = 8 * 60 * 60 * 1000; // 8 hours
 const PREVIEW_WAIT_MS = 4000;
+
+// What to do when a navigation lands on an anti-bot interstitial.
+const CHALLENGE_HINTS: Record<ChallengeVendor, string> = {
+  kasada:
+    "Kasada's server-side check refused to clear for this browser/IP, so the page body is empty. Reloading, waiting, or retrying in the same session usually does not help. Options: ask the user to expand the preview, click Take over, and complete the challenge; or open the session on another machine with `bb zendriver open --machine <name> --url <url>`.",
+  cloudflare:
+    "Cloudflare is verifying the browser. JS checks usually clear within a few seconds on their own; take a fresh snapshot. If a checkbox/Turnstile is shown, ask the user to Take over and click it.",
+  perimeterx:
+    "HUMAN (PerimeterX) press-and-hold challenge. It needs a real human: ask the user to expand the preview, click Take over, and press and hold the button, then Hand back.",
+  datadome:
+    "DataDome is blocking this browser/IP. Retrying in the same session usually does not help; try another profile (`--ephemeral`), another machine (`--machine`), or ask the user to Take over and solve the CAPTCHA if one is shown.",
+  akamai:
+    "Akamai Bot Manager denied the request. This is usually tied to the IP/profile reputation; try another profile or machine, or ask the user to Take over.",
+  captcha:
+    "The page is showing a CAPTCHA. Ask the user to expand the preview, click Take over, solve it, then click Hand back to agent.",
+  unknown:
+    "The site returned an error status with an empty body, which usually means a bot-protection block. Try another profile (`--ephemeral`), another machine (`--machine`), or ask the user to Take over.",
+};
 
 const storedSessionSchema = z
   .object({
@@ -326,18 +346,29 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
     description: "Emit JSON output",
   };
 
+  function describeChallenge(challenge: unknown): string | null {
+    if (!challenge || typeof challenge !== "object") return null;
+    const { vendor, status } = challenge as { vendor?: unknown; status?: unknown };
+    if (typeof vendor !== "string") return null;
+    const http = typeof status === "number" ? `HTTP ${status}` : "no content";
+    const hint =
+      CHALLENGE_HINTS[vendor as ChallengeVendor] ?? CHALLENGE_HINTS.unknown;
+    return `[anti-bot challenge] ${vendor} (${http}). ${hint}`;
+  }
+
   function formatOutput(data: unknown, asJson: boolean | undefined): string {
     if (asJson) return JSON.stringify(data);
     if (typeof data === "string") return data;
+    const banner = describeChallenge((data as { challenge?: unknown })?.challenge);
     if (
       data &&
       typeof data === "object" &&
       "text" in data &&
       typeof (data as { text?: unknown }).text === "string"
     ) {
-      return (data as { text: string }).text;
+      return (banner ? `${banner}\n\n` : "") + (data as { text: string }).text;
     }
-    return JSON.stringify(data, null, 2);
+    return (banner ? `${banner}\n` : "") + JSON.stringify(data, null, 2);
   }
 
   bb.cli.register(
@@ -428,6 +459,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
 
             let url = "about:blank";
             let title = "";
+            let challenge: ChallengeInfo | null = null;
             if (input.options.url) {
               const nav = await host.call(
                 "command",
@@ -436,18 +468,23 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
                   action: { cmd: "goto", url: input.options.url },
                   timeoutMs: 30_000,
                 },
-                { hostId, signal: ctx.signal, timeoutMs: 40_000 },
+                { hostId, signal: ctx.signal, timeoutMs: 45_000 },
               );
               url = nav.url;
               title = nav.title;
+              challenge = nav.challenge ?? null;
             }
 
             const out = {
               ...session,
               url,
               title,
+              ...(challenge ? { challenge } : {}),
               previewDirective: previewDirectiveFor(id),
             };
+            if (challenge) {
+              process.stderr.write(`${describeChallenge(challenge)}\n`);
+            }
             return { exitCode: 0, stdout: JSON.stringify(out) };
           },
         }),

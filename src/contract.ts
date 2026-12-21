@@ -66,17 +66,37 @@ export const screenshotResultSchema = z
   })
   .strict();
 
+export const challengeVendorSchema = z.enum([
+  "kasada",
+  "cloudflare",
+  "perimeterx",
+  "datadome",
+  "akamai",
+  "captcha",
+  "unknown",
+]);
+
+export const challengeInfoSchema = z
+  .object({
+    vendor: challengeVendorSchema,
+    status: z.number().int(),
+  })
+  .strict();
+
 export const actionResultSchema = z
   .object({
     ok: z.boolean(),
     url: z.string().max(2000),
     title: z.string().max(300),
+    challenge: challengeInfoSchema.optional(),
     text: z.string().max(200_000).optional(),
     screenshot: screenshotResultSchema.optional(),
     tabs: z.array(tabInfoSchema).max(64).optional(),
   })
   .strict();
 
+export type ChallengeVendor = z.infer<typeof challengeVendorSchema>;
+export type ChallengeInfo = z.infer<typeof challengeInfoSchema>;
 export type ActionResult = z.infer<typeof actionResultSchema>;
 
 export const recordedKeystrokeSchema = z
