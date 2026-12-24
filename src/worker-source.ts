@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.1.5";
+export const WORKER_VERSION = "0.2.0";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -247,24 +247,22 @@ def _build_browser_args(ignore_gpu_blocklist: bool, has_dri: bool | None = None)
     return browser_args
 
 
-class SessionWorker:
-    def __init__(
-        self,
-        chrome_path: str,
-        user_data_dir: str,
-        screenshot_dir: str,
-        ignore_gpu_blocklist: bool,
-    ) -> None:
-        self.chrome_path = chrome_path
-        self.user_data_dir = user_data_dir
+def _target_id(tab: zd.Tab) -> str:
+    if tab.target is not None and tab.target.target_id is not None:
+        return str(tab.target.target_id)
+    return str(id(tab))
+
+
+class SessionState:
+    def __init__(self, session_id: str, screenshot_dir: str, initial_tab: zd.Tab) -> None:
+        self.session_id = session_id
         self.screenshot_dir = Path(screenshot_dir)
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
-        self.ignore_gpu_blocklist = ignore_gpu_blocklist
-
-        self.browser: zd.Browser | None = None
-        self.active_tab: zd.Tab | None = None
+        self.tab_ids: list[str] = [_target_id(initial_tab)]
+        self.active_tab: zd.Tab | None = initial_tab
         self.ref_map: dict[str, int] = {}
         self.shot_counter = 0
+        self.cmd_lock = asyncio.Lock()
 
         # Screencast / live preview state
         self.frame_seq = 0
@@ -274,7 +272,24 @@ class SessionWorker:
         self.screencast_width: int = 0
         self.screencast_handler_tabs: set[str] = set()
 
-    async def start(self) -> dict[str, Any]:
+
+class BrowserWorker:
+    def __init__(
+        self,
+        chrome_path: str,
+        user_data_dir: str,
+        ignore_gpu_blocklist: bool,
+    ) -> None:
+        self.chrome_path = chrome_path
+        self.user_data_dir = user_data_dir
+        self.ignore_gpu_blocklist = ignore_gpu_blocklist
+
+        self.browser: zd.Browser | None = None
+        self.initial_tab_available = True
+        self.sessions: dict[str, SessionState] = {}
+        self.browser_lock = asyncio.Lock()
+
+    async def start(self) -> None:
         browser_args = _build_browser_args(self.ignore_gpu_blocklist)
 
         self.browser = await zd.start(
@@ -284,40 +299,128 @@ class SessionWorker:
             user_data_dir=self.user_data_dir,
             browser_args=browser_args,
         )
-        self.active_tab = self.browser.main_tab
-        if self.active_tab is None:
-            self.active_tab = await self.browser.get("about:blank")
-        await self._ensure_page_info()
-        return await self._page_meta()
+        if self.browser.main_tab is None:
+            await self.browser.get("about:blank")
 
     async def stop(self) -> None:
+        self.sessions.clear()
         if self.browser is not None:
             try:
                 await self.browser.stop()
             except Exception as exc:
                 log(f"error stopping browser: {exc}")
             self.browser = None
-            self.active_tab = None
 
-    def _tab(self) -> zd.Tab:
+    def _get_session(self, session_id: str) -> SessionState:
+        sess = self.sessions.get(session_id)
+        if sess is None:
+            raise RuntimeError(f"Unknown session '{session_id}'")
+        return sess
+
+    async def create_session(self, session_id: str, screenshot_dir: str) -> dict[str, str]:
         if self.browser is None:
             raise RuntimeError("Browser is not running")
-        if self.active_tab is not None and self.active_tab in self.browser.tabs:
-            return self.active_tab
-        if self.browser.tabs:
-            self.active_tab = self.browser.tabs[0]
-            return self.active_tab
-        raise RuntimeError("No open browser tabs")
+        async with self.browser_lock:
+            if session_id in self.sessions:
+                raise RuntimeError(f"Session '{session_id}' already exists")
 
-    async def _ensure_page_info(self) -> None:
-        tab = self._tab()
+            claimed: set[str] = set()
+            for other in self.sessions.values():
+                claimed.update(other.tab_ids)
+
+            tab: zd.Tab | None = None
+            if (
+                self.initial_tab_available
+                and self.browser.main_tab is not None
+                and self.browser.main_tab in self.browser.tabs
+                and _target_id(self.browser.main_tab) not in claimed
+            ):
+                tab = self.browser.main_tab
+                self.initial_tab_available = False
+            else:
+                self.initial_tab_available = False
+                tab = await self.browser.get("about:blank", new_window=True)
+                try:
+                    conn = self.browser.connection
+                    if conn is not None and tab.target is not None and tab.target.target_id is not None:
+                        win_id, _ = await conn.send(
+                            cdp.browser.get_window_for_target(target_id=tab.target.target_id)
+                        )
+                        await conn.send(
+                            cdp.browser.set_window_bounds(
+                                window_id=win_id,
+                                bounds=cdp.browser.Bounds(width=1280, height=720),
+                            )
+                        )
+                except Exception as exc:
+                    log(f"set_window_bounds skipped: {exc}")
+
+            sess = SessionState(session_id, screenshot_dir, tab)
+            self.sessions[session_id] = sess
+            await self._ensure_page_info(sess)
+            return await self._page_meta(sess)
+
+    async def close_session(self, session_id: str) -> None:
+        async with self.browser_lock:
+            sess = self.sessions.pop(session_id, None)
+            if sess is None:
+                return
+            tabs = self._session_tabs(sess)
+            for t in tabs:
+                try:
+                    await t.send(cdp.page.stop_screencast())
+                except Exception:
+                    pass
+                try:
+                    await t.close()
+                except Exception as exc:
+                    log(f"error closing tab for session {session_id}: {exc}")
+
+    def _session_tabs(self, sess: SessionState) -> list[zd.Tab]:
+        if self.browser is None:
+            raise RuntimeError("Browser is not running")
+        live_by_id: dict[str, zd.Tab] = {_target_id(t): t for t in self.browser.tabs}
+        sess.tab_ids = [tid for tid in sess.tab_ids if tid in live_by_id]
+        owned = set(sess.tab_ids)
+
+        claimed_by_others: set[str] = set()
+        for other in self.sessions.values():
+            if other is not sess:
+                claimed_by_others.update(other.tab_ids)
+
+        # Adopt popups / target=_blank tabs opened by any tab in this session
+        changed = True
+        while changed:
+            changed = False
+            for tid, t in live_by_id.items():
+                if tid in owned or tid in claimed_by_others:
+                    continue
+                opener = getattr(t.target, "opener_id", None) if t.target is not None else None
+                if opener is not None and str(opener) in owned:
+                    sess.tab_ids.append(tid)
+                    owned.add(tid)
+                    changed = True
+
+        return [live_by_id[tid] for tid in sess.tab_ids if tid in live_by_id]
+
+    def _tab(self, sess: SessionState) -> zd.Tab:
+        tabs = self._session_tabs(sess)
+        if sess.active_tab is not None and sess.active_tab in tabs:
+            return sess.active_tab
+        if tabs:
+            sess.active_tab = tabs[-1]
+            return sess.active_tab
+        raise RuntimeError("No open browser tabs in this session")
+
+    async def _ensure_page_info(self, sess: SessionState) -> None:
+        tab = self._tab(sess)
         try:
             await tab.update_target()
         except Exception:
             pass
 
-    async def _page_meta(self) -> dict[str, str]:
-        tab = self._tab()
+    async def _page_meta(self, sess: SessionState) -> dict[str, str]:
+        tab = self._tab(sess)
         url = ""
         title = ""
         try:
@@ -339,15 +442,15 @@ class SessionWorker:
                 title = ""
         return {"url": url, "title": title}
 
-    async def _capture_fallback_frame(self, tab: zd.Tab) -> None:
+    async def _capture_fallback_frame(self, sess: SessionState, tab: zd.Tab) -> None:
         try:
             b64 = await tab.send(cdp.page.capture_screenshot(format_="jpeg", quality=65))
             raw = base64.b64decode(b64)
             w, h = jpeg_dimensions(raw)
-            meta = await self._page_meta()
-            self.frame_seq += 1
-            self.latest_frame = {
-                "sequence": self.frame_seq,
+            meta = await self._page_meta(sess)
+            sess.frame_seq += 1
+            sess.latest_frame = {
+                "sequence": sess.frame_seq,
                 "mimeType": "image/jpeg",
                 "data": b64,
                 "width": w,
@@ -355,18 +458,18 @@ class SessionWorker:
                 "url": meta["url"],
                 "title": meta["title"],
             }
-            self.frame_event.set()
-            self.frame_event = asyncio.Event()
+            sess.frame_event.set()
+            sess.frame_event = asyncio.Event()
         except Exception as exc:
             log(f"fallback frame capture failed: {exc}")
 
-    async def _ensure_screencast(self, size: str) -> None:
-        tab = self._tab()
+    async def _ensure_screencast(self, sess: SessionState, size: str) -> None:
+        tab = self._tab(sess)
         target_width = 1280 if size == "full" else 640
         target_height = 720 if size == "full" else 360
-        tab_id = str(getattr(tab.target, "target_id", id(tab)))
+        tab_id = _target_id(tab)
 
-        if tab_id not in self.screencast_handler_tabs:
+        if tab_id not in sess.screencast_handler_tabs:
             async def on_frame(ev: cdp.page.ScreencastFrame) -> None:
                 try:
                     await tab.send(cdp.page.screencast_frame_ack(session_id=ev.session_id))
@@ -376,9 +479,9 @@ class SessionWorker:
                 h = int(getattr(ev.metadata, "device_height", 720) or 720)
                 url = str(getattr(tab.target, "url", "") or "")[:2000]
                 title = str(getattr(tab.target, "title", "") or "")[:300]
-                self.frame_seq += 1
-                self.latest_frame = {
-                    "sequence": self.frame_seq,
+                sess.frame_seq += 1
+                sess.latest_frame = {
+                    "sequence": sess.frame_seq,
                     "mimeType": "image/jpeg",
                     "data": ev.data,
                     "width": w,
@@ -386,13 +489,13 @@ class SessionWorker:
                     "url": url,
                     "title": title,
                 }
-                self.frame_event.set()
-                self.frame_event = asyncio.Event()
+                sess.frame_event.set()
+                sess.frame_event = asyncio.Event()
 
             tab.add_handler(cdp.page.ScreencastFrame, on_frame)
-            self.screencast_handler_tabs.add(tab_id)
+            sess.screencast_handler_tabs.add(tab_id)
 
-        if self.screencast_tab_id != tab_id or self.screencast_width != target_width:
+        if sess.screencast_tab_id != tab_id or sess.screencast_width != target_width:
             try:
                 await tab.send(cdp.page.stop_screencast())
             except Exception:
@@ -406,29 +509,30 @@ class SessionWorker:
                     every_nth_frame=1,
                 )
             )
-            self.screencast_tab_id = tab_id
-            self.screencast_width = target_width
-            if self.latest_frame is None:
-                await self._capture_fallback_frame(tab)
+            sess.screencast_tab_id = tab_id
+            sess.screencast_width = target_width
+            if sess.latest_frame is None:
+                await self._capture_fallback_frame(sess, tab)
 
-    async def handle_preview(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def handle_preview(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        sess = self._get_session(session_id)
         after_seq = int(params.get("afterSequence", 0))
         wait_ms = int(params.get("waitMs", 5000))
         size = str(params.get("size", "thumbnail"))
-        await self._ensure_screencast(size)
+        await self._ensure_screencast(sess, size)
 
-        if self.latest_frame is not None and self.latest_frame["sequence"] > after_seq:
-            return {"frame": self.latest_frame}
+        if sess.latest_frame is not None and sess.latest_frame["sequence"] > after_seq:
+            return {"frame": sess.latest_frame}
 
         if wait_ms > 0:
-            ev = self.frame_event
+            ev = sess.frame_event
             try:
                 await asyncio.wait_for(ev.wait(), timeout=wait_ms / 1000.0)
             except asyncio.TimeoutError:
                 pass
 
-        if self.latest_frame is not None and self.latest_frame["sequence"] > after_seq:
-            return {"frame": self.latest_frame}
+        if sess.latest_frame is not None and sess.latest_frame["sequence"] > after_seq:
+            return {"frame": sess.latest_frame}
         return {"frame": None}
 
     async def _dispatch_click(
@@ -624,7 +728,7 @@ class SessionWorker:
                 return float(val["x"]), float(val["y"])
         raise RuntimeError(f"Could not resolve coordinates for element (backend_node_id={backend_node_id})")
 
-    async def _build_snapshot(self, tab: zd.Tab, max_nodes: int) -> str:
+    async def _build_snapshot(self, sess: SessionState, tab: zd.Tab, max_nodes: int) -> str:
         nodes = await tab.send(cdp.accessibility.get_full_ax_tree())
         by_id: dict[str, Any] = {str(n.node_id): n for n in nodes}
         child_ids_all: set[str] = set()
@@ -635,7 +739,7 @@ class SessionWorker:
         if not roots and nodes:
             roots = [nodes[0]]
 
-        self.ref_map.clear()
+        sess.ref_map.clear()
         ref_counter = 0
         lines: list[str] = []
 
@@ -678,7 +782,7 @@ class SessionWorker:
                 if is_interactive and backend_id is not None:
                     ref_counter += 1
                     ref = f"e{ref_counter}"
-                    self.ref_map[ref] = int(backend_id)
+                    sess.ref_map[ref] = int(backend_id)
                     ref_tag = f" [ref={ref}]"
 
                 indent = "  " * min(depth, 10)
@@ -704,15 +808,15 @@ class SessionWorker:
         for root in roots:
             visit(root, 0, "")
 
-        meta = await self._page_meta()
+        meta = await self._page_meta(sess)
         header = [f"url: {meta['url']}", f"title: {meta['title']}"]
         if len(lines) >= max_nodes:
             lines.append(f"... (truncated at {max_nodes} nodes)")
         return "\n".join(header + lines)
 
-    async def handle_command(self, action: dict[str, Any]) -> dict[str, Any]:
+    async def handle_command(self, sess: SessionState, action: dict[str, Any]) -> dict[str, Any]:
         cmd = action["cmd"]
-        tab = self._tab()
+        tab = self._tab(sess)
 
         if cmd == "goto":
             url = action["url"]
@@ -720,40 +824,40 @@ class SessionWorker:
                 url = "https://" + url
             await tab.get(url)
             await tab.sleep(0.5)
-            await self._capture_fallback_frame(tab)
-            meta = await self._page_meta()
+            await self._capture_fallback_frame(sess, tab)
+            meta = await self._page_meta(sess)
             return {"ok": True, **meta}
 
         if cmd == "back":
             await tab.back()
             await tab.sleep(0.3)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "forward":
             await tab.forward()
             await tab.sleep(0.3)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "reload":
             await tab.reload()
             await tab.sleep(0.4)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "snapshot":
             max_nodes = int(action.get("maxNodes", 400))
-            snap = await self._build_snapshot(tab, max_nodes)
-            meta = await self._page_meta()
+            snap = await self._build_snapshot(sess, tab, max_nodes)
+            meta = await self._page_meta(sess)
             return {"ok": True, **meta, "text": snap}
 
         if cmd == "click":
             if action.get("ref"):
                 ref = action["ref"].removeprefix("ref/")
-                if ref not in self.ref_map:
+                if ref not in sess.ref_map:
                     raise RuntimeError(f"Unknown ref '{ref}'. Take a fresh snapshot first.")
-                x, y = await self._point_for_backend_node(tab, self.ref_map[ref])
+                x, y = await self._point_for_backend_node(tab, sess.ref_map[ref])
                 await self._dispatch_click(tab, x, y)
             elif action.get("selector"):
                 elem = await tab.select(action["selector"], timeout=10)
@@ -766,16 +870,16 @@ class SessionWorker:
             else:
                 raise RuntimeError("click requires ref, selector, text, or x/y")
             await tab.sleep(0.3)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "type":
             text = action["text"]
             if action.get("ref"):
                 ref = action["ref"].removeprefix("ref/")
-                if ref not in self.ref_map:
+                if ref not in sess.ref_map:
                     raise RuntimeError(f"Unknown ref '{ref}'. Take a fresh snapshot first.")
-                x, y = await self._point_for_backend_node(tab, self.ref_map[ref])
+                x, y = await self._point_for_backend_node(tab, sess.ref_map[ref])
                 await self._dispatch_click(tab, x, y)
             elif action.get("selector"):
                 elem = await tab.select(action["selector"], timeout=10)
@@ -800,14 +904,14 @@ class SessionWorker:
             if action.get("submit"):
                 await self._dispatch_key(tab, "Enter")
             await tab.sleep(0.25)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "press":
             await self._dispatch_key(tab, action["key"])
             await tab.sleep(0.2)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "scroll":
             direction = action.get("direction", "down")
@@ -827,18 +931,18 @@ class SessionWorker:
                 )
             )
             await tab.sleep(0.25)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "wait":
             await tab.sleep(int(action.get("ms", 1000)) / 1000.0)
-            await self._capture_fallback_frame(tab)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "eval":
             res = await tab.evaluate(action["expression"], await_promise=True)
             out = res if isinstance(res, str) else json.dumps(res, default=str)
-            meta = await self._page_meta()
+            meta = await self._page_meta(sess)
             return {"ok": True, **meta, "text": (out or "")[:190_000]}
 
         if cmd == "screenshot":
@@ -846,11 +950,11 @@ class SessionWorker:
             b64 = await tab.send(cdp.page.capture_screenshot(format_="jpeg", quality=quality))
             raw = base64.b64decode(b64)
             w, h = jpeg_dimensions(raw)
-            self.shot_counter += 1
-            out_path = self.screenshot_dir / f"shot-{self.shot_counter}-{int(time.time())}.jpg"
+            sess.shot_counter += 1
+            out_path = sess.screenshot_dir / f"shot-{sess.shot_counter}-{int(time.time())}.jpg"
             out_path.write_bytes(raw)
             os.chmod(out_path, 0o600)
-            meta = await self._page_meta()
+            meta = await self._page_meta(sess)
             return {
                 "ok": True,
                 **meta,
@@ -864,7 +968,7 @@ class SessionWorker:
 
         if cmd == "tabs":
             tabs_out = []
-            for idx, t in enumerate(self.browser.tabs if self.browser else []):
+            for idx, t in enumerate(self._session_tabs(sess)):
                 try:
                     await t.update_target()
                 except Exception:
@@ -877,28 +981,31 @@ class SessionWorker:
                         "title": str(getattr(t.target, "title", "") or "")[:300],
                     }
                 )
-            return {"ok": True, **(await self._page_meta()), "tabs": tabs_out}
+            return {"ok": True, **(await self._page_meta(sess)), "tabs": tabs_out}
 
         if cmd == "new_tab":
             assert self.browser is not None
             url = action.get("url", "about:blank")
             new_t = await self.browser.get(url, new_tab=True)
-            self.active_tab = new_t
-            self.ref_map.clear()
+            tid = _target_id(new_t)
+            if tid not in sess.tab_ids:
+                sess.tab_ids.append(tid)
+            sess.active_tab = new_t
+            sess.ref_map.clear()
             await new_t.sleep(0.3)
-            await self._capture_fallback_frame(new_t)
-            return {"ok": True, **(await self._page_meta())}
+            await self._capture_fallback_frame(sess, new_t)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         if cmd == "switch_tab":
-            assert self.browser is not None
+            session_tabs = self._session_tabs(sess)
             idx = int(action["index"])
-            if idx < 0 or idx >= len(self.browser.tabs):
-                raise RuntimeError(f"Tab index {idx} out of range (0..{len(self.browser.tabs) - 1})")
-            self.active_tab = self.browser.tabs[idx]
-            await self.active_tab.bring_to_front()
-            self.ref_map.clear()
-            await self._capture_fallback_frame(self.active_tab)
-            return {"ok": True, **(await self._page_meta())}
+            if idx < 0 or idx >= len(session_tabs):
+                raise RuntimeError(f"Tab index {idx} out of range (0..{len(session_tabs) - 1})")
+            sess.active_tab = session_tabs[idx]
+            await sess.active_tab.bring_to_front()
+            sess.ref_map.clear()
+            await self._capture_fallback_frame(sess, sess.active_tab)
+            return {"ok": True, **(await self._page_meta(sess))}
 
         raise RuntimeError(f"Unknown command: {cmd}")
 
@@ -921,9 +1028,9 @@ class SessionWorker:
         except Exception:
             return ""
 
-    async def handle_human_input(self, action: dict[str, Any]) -> dict[str, Any]:
+    async def handle_human_input(self, sess: SessionState, action: dict[str, Any]) -> dict[str, Any]:
         kind = action["kind"]
-        tab = self._tab()
+        tab = self._tab(sess)
         copied_text: str | None = None
 
         if kind == "click":
@@ -1029,14 +1136,14 @@ class SessionWorker:
             raise RuntimeError(f"Unknown human input kind: {kind}")
 
         await tab.sleep(0.02 if kind == "key" else 0.1)
-        await self._capture_fallback_frame(tab)
-        out: dict[str, Any] = {"ok": True, **(await self._page_meta())}
+        await self._capture_fallback_frame(sess, tab)
+        out: dict[str, Any] = {"ok": True, **(await self._page_meta(sess))}
         if copied_text:
             out["copiedText"] = copied_text
         return out
 
 
-async def serve(worker: SessionWorker) -> None:
+async def serve(worker: BrowserWorker) -> None:
     write_lock = asyncio.Lock()
 
     async def send(obj: dict[str, Any]) -> None:
@@ -1045,29 +1152,37 @@ async def serve(worker: SessionWorker) -> None:
             sys.stdout.write(line)
             sys.stdout.flush()
 
-    meta = await worker.start()
-    await send({"event": "ready", **meta})
+    await worker.start()
+    await send({"event": "ready"})
 
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
     protocol = asyncio.StreamReaderProtocol(reader)
     await loop.connect_read_pipe(lambda: protocol, sys.stdin)
 
-    cmd_lock = asyncio.Lock()
-
     async def dispatch_req(req: dict[str, Any]) -> None:
         req_id = req.get("id")
         method = req.get("method")
         params = req.get("params") or {}
         try:
-            if method == "preview":
-                result = await worker.handle_preview(params)
+            if method == "createSession":
+                result = await worker.create_session(
+                    str(params["sessionId"]),
+                    str(params["screenshotDir"]),
+                )
+            elif method == "closeSession":
+                await worker.close_session(str(params["sessionId"]))
+                result = None
+            elif method == "preview":
+                result = await worker.handle_preview(str(params["sessionId"]), params)
             elif method == "command":
-                async with cmd_lock:
-                    result = await worker.handle_command(params)
+                sess = worker._get_session(str(params["sessionId"]))
+                async with sess.cmd_lock:
+                    result = await worker.handle_command(sess, params["action"])
             elif method == "humanInput":
-                async with cmd_lock:
-                    result = await worker.handle_human_input(params)
+                sess = worker._get_session(str(params["sessionId"]))
+                async with sess.cmd_lock:
+                    result = await worker.handle_human_input(sess, params["action"])
             elif method == "close":
                 await worker.stop()
                 await send({"id": req_id, "result": None})
@@ -1102,14 +1217,12 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--chrome-path", required=True)
     p.add_argument("--user-data-dir", required=True)
-    p.add_argument("--screenshot-dir", required=True)
     p.add_argument("--ignore-gpu-blocklist", action="store_true")
     args = p.parse_args()
 
-    worker = SessionWorker(
+    worker = BrowserWorker(
         chrome_path=args.chrome_path,
         user_data_dir=args.user_data_dir,
-        screenshot_dir=args.screenshot_dir,
         ignore_gpu_blocklist=args.ignore_gpu_blocklist,
     )
     asyncio.run(serve(worker))

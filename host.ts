@@ -18,21 +18,28 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
 }
 
-interface ActiveSession {
+interface SessionHandle {
   sessionId: string;
+  screenshotDir: string;
+}
+
+interface ProfileRuntime {
+  key: string;
   profile: string;
   ephemeral: boolean;
   ephemeralDir: string | null;
-  screenshotDir: string;
   xvfb: ChildProcess | null;
   worker: ChildProcess;
   nextReqId: number;
   pending: Map<number, PendingRequest>;
+  sessions: Map<string, SessionHandle>;
   closed: boolean;
 }
 
-const sessions = new Map<string, ActiveSession>();
-const profileLocks = new Map<string, string>(); // profileName -> sessionId
+const runtimes = new Map<string, ProfileRuntime>(); // runtimeKey -> ProfileRuntime
+const runtimeStartPromises = new Map<string, Promise<ProfileRuntime>>();
+const runtimeTeardownPromises = new Map<string, Promise<void>>();
+const sessionToRuntime = new Map<string, ProfileRuntime>(); // sessionId -> ProfileRuntime
 let retainLease: { dispose: () => void } | null = null;
 let prepareInFlight: Promise<{
   ready: true;
@@ -240,94 +247,294 @@ async function startXvfb(
 }
 
 function sendWorkerRpc(
-  session: ActiveSession,
+  runtime: ProfileRuntime,
   method: string,
   params: Record<string, unknown>,
   timeoutMs: number,
 ): Promise<unknown> {
-  if (session.closed) {
-    return Promise.reject(new Error("Browser session is closed"));
+  if (runtime.closed) {
+    return Promise.reject(new Error("Browser runtime is closed"));
   }
-  const id = ++session.nextReqId;
+  const id = ++runtime.nextReqId;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      session.pending.delete(id);
+      runtime.pending.delete(id);
       reject(new Error(`Browser worker timed out on '${method}' after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    session.pending.set(id, { resolve, reject, timer });
+    runtime.pending.set(id, { resolve, reject, timer });
     const payload = JSON.stringify({ id, method, params }) + "\n";
-    session.worker.stdin?.write(payload, (err) => {
+    runtime.worker.stdin?.write(payload, (err) => {
       if (err) {
         clearTimeout(timer);
-        session.pending.delete(id);
+        runtime.pending.delete(id);
         reject(new Error(`Failed to write to browser worker: ${err.message}`));
       }
     });
   });
 }
 
-async function teardownSession(sessionId: string): Promise<void> {
-  const session = sessions.get(sessionId);
-  if (!session) return;
-  session.closed = true;
-  sessions.delete(sessionId);
-  if (!session.ephemeral && profileLocks.get(session.profile) === sessionId) {
-    profileLocks.delete(session.profile);
+function teardownRuntime(runtime: ProfileRuntime): Promise<void> {
+  if (runtime.closed) {
+    return runtimeTeardownPromises.get(runtime.key) ?? Promise.resolve();
+  }
+  runtime.closed = true;
+  if (runtimes.get(runtime.key) === runtime) {
+    runtimes.delete(runtime.key);
   }
 
-  for (const [, req] of session.pending) {
+  const sessionHandles = [...runtime.sessions.values()];
+  runtime.sessions.clear();
+  for (const h of sessionHandles) {
+    if (sessionToRuntime.get(h.sessionId) === runtime) {
+      sessionToRuntime.delete(h.sessionId);
+    }
+  }
+
+  for (const [, req] of runtime.pending) {
     clearTimeout(req.timer);
     req.reject(new Error("Browser session closed"));
   }
-  session.pending.clear();
+  runtime.pending.clear();
 
-  try {
-    session.worker.stdin?.write(
-      JSON.stringify({ id: ++session.nextReqId, method: "close", params: {} }) + "\n",
-    );
-  } catch {
-    // ignore
-  }
-
-  await new Promise<void>((resolve) => {
-    const killTimer = setTimeout(() => {
-      try {
-        session.worker.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-      resolve();
-    }, 1500);
-    session.worker.once("exit", () => {
-      clearTimeout(killTimer);
-      resolve();
-    });
+  const p = (async () => {
     try {
-      session.worker.kill("SIGTERM");
-    } catch {
-      clearTimeout(killTimer);
-      resolve();
-    }
-  });
-
-  if (session.xvfb) {
-    try {
-      session.xvfb.kill("SIGTERM");
+      runtime.worker.stdin?.write(
+        JSON.stringify({ id: ++runtime.nextReqId, method: "close", params: {} }) + "\n",
+      );
     } catch {
       // ignore
     }
+
+    await new Promise<void>((resolve) => {
+      const killTimer = setTimeout(() => {
+        try {
+          runtime.worker.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 1500);
+      runtime.worker.once("exit", () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+      try {
+        runtime.worker.kill("SIGTERM");
+      } catch {
+        clearTimeout(killTimer);
+        resolve();
+      }
+    });
+
+    if (runtime.xvfb) {
+      try {
+        runtime.xvfb.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
+
+    if (runtime.ephemeralDir) {
+      await rm(runtime.ephemeralDir, { recursive: true, force: true }).catch(() => {});
+    }
+    await Promise.allSettled(
+      sessionHandles.map((h) => rm(h.screenshotDir, { recursive: true, force: true })),
+    );
+
+    if (runtimes.size === 0 && runtimeStartPromises.size === 0 && retainLease) {
+      retainLease.dispose();
+      retainLease = null;
+    }
+  })().finally(() => {
+    if (runtimeTeardownPromises.get(runtime.key) === p) {
+      runtimeTeardownPromises.delete(runtime.key);
+    }
+  });
+
+  runtimeTeardownPromises.set(runtime.key, p);
+  return p;
+}
+
+async function teardownSession(sessionId: string): Promise<void> {
+  const runtime = sessionToRuntime.get(sessionId);
+  if (!runtime) return;
+  sessionToRuntime.delete(sessionId);
+  const handle = runtime.sessions.get(sessionId);
+  runtime.sessions.delete(sessionId);
+
+  if (runtime.sessions.size === 0) {
+    await teardownRuntime(runtime);
+    if (handle) {
+      await rm(handle.screenshotDir, { recursive: true, force: true }).catch(() => {});
+    }
+    return;
   }
 
-  if (session.ephemeralDir) {
-    await rm(session.ephemeralDir, { recursive: true, force: true }).catch(() => {});
+  await sendWorkerRpc(runtime, "closeSession", { sessionId }, 10_000).catch(() => {});
+  if (handle) {
+    await rm(handle.screenshotDir, { recursive: true, force: true }).catch(() => {});
   }
-  await rm(session.screenshotDir, { recursive: true, force: true }).catch(() => {});
+}
 
-  if (sessions.size === 0 && retainLease) {
-    retainLease.dispose();
-    retainLease = null;
+async function ensureProfileRuntime(opts: {
+  runtimeKey: string;
+  sessionId: string;
+  profile: string;
+  ephemeral: boolean;
+  browserPath?: string;
+  useXvfb: boolean;
+  ignoreGpuBlocklist: boolean;
+  dataDir: string;
+  tempDir: string;
+  retainWorker: () => { dispose: () => void };
+}): Promise<ProfileRuntime> {
+  const existing = runtimes.get(opts.runtimeKey);
+  if (existing && !existing.closed) {
+    return existing;
   }
+
+  const inFlight = runtimeStartPromises.get(opts.runtimeKey);
+  if (inFlight) {
+    return await inFlight;
+  }
+
+  const startPromise = (async () => {
+    const pendingTeardown = runtimeTeardownPromises.get(opts.runtimeKey);
+    if (pendingTeardown) {
+      await pendingTeardown;
+    }
+
+    const chromePath = await findGoogleChrome(opts.browserPath);
+    const { pythonPath, workerPath } = await ensurePythonRuntime(opts.dataDir);
+
+    let xvfbProc: ChildProcess | null = null;
+    let displayEnv = process.env.DISPLAY;
+
+    if (process.platform === "linux" && opts.useXvfb) {
+      const xvfbPath = await findXvfb();
+      if (!xvfbPath) {
+        throw new Error(
+          "Xvfb is required for headed Chrome on Linux. Install it with: sudo apt install -y xvfb",
+        );
+      }
+      const started = await startXvfb(xvfbPath);
+      xvfbProc = started.proc;
+      displayEnv = started.display;
+    }
+
+    const ephemeralDir = opts.ephemeral
+      ? path.join(opts.tempDir, `ephemeral-${opts.sessionId}`)
+      : null;
+    const userDataDir = ephemeralDir
+      ? ephemeralDir
+      : path.join(opts.dataDir, "profiles", opts.profile);
+
+    await mkdir(userDataDir, { recursive: true, mode: 0o700 });
+
+    const workerArgs = [
+      workerPath,
+      "--chrome-path",
+      chromePath,
+      "--user-data-dir",
+      userDataDir,
+    ];
+    if (opts.ignoreGpuBlocklist) {
+      workerArgs.push("--ignore-gpu-blocklist");
+    }
+
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (displayEnv) env.DISPLAY = displayEnv;
+
+    const worker = spawn(pythonPath, workerArgs, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env,
+    });
+
+    const runtime: ProfileRuntime = {
+      key: opts.runtimeKey,
+      profile: opts.profile,
+      ephemeral: opts.ephemeral,
+      ephemeralDir,
+      xvfb: xvfbProc,
+      worker,
+      nextReqId: 0,
+      pending: new Map(),
+      sessions: new Map(),
+      closed: false,
+    };
+
+    runtimes.set(opts.runtimeKey, runtime);
+    if (!retainLease) {
+      retainLease = opts.retainWorker();
+    }
+
+    let stderrTail = "";
+    worker.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
+    });
+
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out starting Zendriver Chrome session. ${stderrTail}`.trim(),
+          ),
+        );
+      }, 25_000);
+
+      const rl = readline.createInterface({ input: worker.stdout! });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (msg.event === "ready") {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        const id = typeof msg.id === "number" ? msg.id : null;
+        if (id === null) return;
+        const req = runtime.pending.get(id);
+        if (!req) return;
+        runtime.pending.delete(id);
+        clearTimeout(req.timer);
+        if (typeof msg.error === "string") {
+          req.reject(new Error(msg.error));
+        } else {
+          req.resolve(msg.result);
+        }
+      });
+
+      worker.once("exit", (code, sig) => {
+        clearTimeout(timer);
+        const reason = `Zendriver worker exited (code=${code}, signal=${sig}). ${stderrTail}`.trim();
+        reject(new Error(reason));
+        if (!runtime.closed) {
+          void teardownRuntime(runtime);
+        }
+      });
+    });
+
+    try {
+      await readyPromise;
+      return runtime;
+    } catch (err) {
+      await teardownRuntime(runtime);
+      throw err;
+    }
+  })().finally(() => {
+    if (runtimeStartPromises.get(opts.runtimeKey) === startPromise) {
+      runtimeStartPromises.delete(opts.runtimeKey);
+    }
+  });
+
+  runtimeStartPromises.set(opts.runtimeKey, startPromise);
+  return await startPromise;
 }
 
 export default experimental_defineHostEntry({
@@ -353,160 +560,64 @@ export default experimental_defineHostEntry({
       { sessionId, profile, ephemeral, browserPath, useXvfb, ignoreGpuBlocklist },
       context,
     ) {
-      if (sessions.has(sessionId)) {
+      if (sessionToRuntime.has(sessionId)) {
         throw new Error(`Session ${sessionId} is already open on this host.`);
       }
-      if (!ephemeral && profileLocks.has(profile)) {
-        const holder = profileLocks.get(profile);
-        throw new Error(
-          `Persistent profile '${profile}' is already in use by session ${holder}. Close that session first, or open with --ephemeral or another --profile name.`,
-        );
-      }
 
-      const chromePath = await findGoogleChrome(browserPath);
-      const { pythonPath, workerPath } = await ensurePythonRuntime(
-        context.experimental_paths.dataDir,
-      );
+      const runtimeKey = ephemeral ? `ephemeral:${sessionId}` : `profile:${profile}`;
+      const runtime = await ensureProfileRuntime({
+        runtimeKey,
+        sessionId,
+        profile,
+        ephemeral,
+        browserPath,
+        useXvfb,
+        ignoreGpuBlocklist,
+        dataDir: context.experimental_paths.dataDir,
+        tempDir: context.experimental_paths.tempDir,
+        retainWorker: () => context.experimental_retainWorker(),
+      });
 
-      let xvfbProc: ChildProcess | null = null;
-      let displayEnv = process.env.DISPLAY;
-
-      if (process.platform === "linux" && useXvfb) {
-        const xvfbPath = await findXvfb();
-        if (!xvfbPath) {
-          throw new Error(
-            "Xvfb is required for headed Chrome on Linux. Install it with: sudo apt install -y xvfb",
-          );
-        }
-        const started = await startXvfb(xvfbPath);
-        xvfbProc = started.proc;
-        displayEnv = started.display;
-      }
-
-      const ephemeralDir = ephemeral
-        ? path.join(context.experimental_paths.tempDir, `ephemeral-${sessionId}`)
-        : null;
-      const userDataDir = ephemeralDir
-        ? ephemeralDir
-        : path.join(context.experimental_paths.dataDir, "profiles", profile);
       const screenshotDir = path.join(
         context.experimental_paths.tempDir,
         `shots-${sessionId}`,
       );
-
-      await mkdir(userDataDir, { recursive: true, mode: 0o700 });
       await mkdir(screenshotDir, { recursive: true, mode: 0o700 });
 
-      const workerArgs = [
-        workerPath,
-        "--chrome-path",
-        chromePath,
-        "--user-data-dir",
-        userDataDir,
-        "--screenshot-dir",
-        screenshotDir,
-      ];
-      if (ignoreGpuBlocklist) {
-        workerArgs.push("--ignore-gpu-blocklist");
-      }
-
-      const env: NodeJS.ProcessEnv = { ...process.env };
-      if (displayEnv) env.DISPLAY = displayEnv;
-
-      const worker = spawn(pythonPath, workerArgs, {
-        stdio: ["pipe", "pipe", "pipe"],
-        env,
-      });
-
-      const session: ActiveSession = {
-        sessionId,
-        profile,
-        ephemeral,
-        ephemeralDir,
-        screenshotDir,
-        xvfb: xvfbProc,
-        worker,
-        nextReqId: 0,
-        pending: new Map(),
-        closed: false,
-      };
-
-      if (!ephemeral) profileLocks.set(profile, sessionId);
-      sessions.set(sessionId, session);
-      if (!retainLease) {
-        retainLease = context.experimental_retainWorker();
-      }
-
-      let stderrTail = "";
-      worker.stderr?.on("data", (chunk: Buffer) => {
-        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
-      });
-
-      const readyPromise = new Promise<{ url: string; title: string }>(
-        (resolve, reject) => {
-          const timer = setTimeout(() => {
-            reject(
-              new Error(
-                `Timed out starting Zendriver Chrome session. ${stderrTail}`.trim(),
-              ),
-            );
-          }, 25_000);
-
-          const rl = readline.createInterface({ input: worker.stdout! });
-          rl.on("line", (line) => {
-            if (!line.trim()) return;
-            let msg: Record<string, unknown>;
-            try {
-              msg = JSON.parse(line) as Record<string, unknown>;
-            } catch {
-              return;
-            }
-            if (msg.event === "ready") {
-              clearTimeout(timer);
-              resolve({
-                url: String(msg.url ?? "about:blank"),
-                title: String(msg.title ?? ""),
-              });
-              return;
-            }
-            const id = typeof msg.id === "number" ? msg.id : null;
-            if (id === null) return;
-            const req = session.pending.get(id);
-            if (!req) return;
-            session.pending.delete(id);
-            clearTimeout(req.timer);
-            if (typeof msg.error === "string") {
-              req.reject(new Error(msg.error));
-            } else {
-              req.resolve(msg.result);
-            }
-          });
-
-          worker.once("exit", (code, sig) => {
-            clearTimeout(timer);
-            const reason = `Zendriver worker exited (code=${code}, signal=${sig}). ${stderrTail}`.trim();
-            reject(new Error(reason));
-            if (!session.closed) {
-              void teardownSession(sessionId);
-            }
-          });
-        },
-      );
+      const handle: SessionHandle = { sessionId, screenshotDir };
+      runtime.sessions.set(sessionId, handle);
+      sessionToRuntime.set(sessionId, runtime);
 
       try {
-        return await readyPromise;
+        const res = await sendWorkerRpc(
+          runtime,
+          "createSession",
+          { sessionId, screenshotDir },
+          30_000,
+        );
+        return res as { url: string; title: string };
       } catch (err) {
-        await teardownSession(sessionId);
+        runtime.sessions.delete(sessionId);
+        sessionToRuntime.delete(sessionId);
+        await rm(screenshotDir, { recursive: true, force: true }).catch(() => {});
+        if (runtime.sessions.size === 0) {
+          await teardownRuntime(runtime);
+        }
         throw err;
       }
     },
 
     async command({ sessionId, action, timeoutMs }) {
-      const session = sessions.get(sessionId);
-      if (!session) {
+      const runtime = sessionToRuntime.get(sessionId);
+      if (!runtime) {
         throw new Error("Session is not running on this host; open a new session.");
       }
-      const res = await sendWorkerRpc(session, "command", action, timeoutMs);
+      const res = await sendWorkerRpc(
+        runtime,
+        "command",
+        { sessionId, action },
+        timeoutMs,
+      );
       return res as {
         ok: boolean;
         url: string;
@@ -523,23 +634,28 @@ export default experimental_defineHostEntry({
     },
 
     async humanInput({ sessionId, action }) {
-      const session = sessions.get(sessionId);
-      if (!session) {
+      const runtime = sessionToRuntime.get(sessionId);
+      if (!runtime) {
         throw new Error("Session is not running on this host.");
       }
-      const res = await sendWorkerRpc(session, "humanInput", action, 45_000);
+      const res = await sendWorkerRpc(
+        runtime,
+        "humanInput",
+        { sessionId, action },
+        45_000,
+      );
       return res as { ok: boolean; url: string; title: string; copiedText?: string };
     },
 
     async preview({ sessionId, afterSequence, waitMs, size }) {
-      const session = sessions.get(sessionId);
-      if (!session) {
+      const runtime = sessionToRuntime.get(sessionId);
+      if (!runtime) {
         return { frame: null };
       }
       const res = await sendWorkerRpc(
-        session,
+        runtime,
         "preview",
-        { afterSequence, waitMs, size },
+        { sessionId, afterSequence, waitMs, size },
         waitMs + 5000,
       );
       return res as {
@@ -562,6 +678,6 @@ export default experimental_defineHostEntry({
   },
 
   async dispose() {
-    await Promise.allSettled([...sessions.keys()].map((id) => teardownSession(id)));
+    await Promise.allSettled([...runtimes.values()].map((rt) => teardownRuntime(rt)));
   },
 });
