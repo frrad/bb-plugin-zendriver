@@ -85,10 +85,23 @@ WORKER_MOD = _load_worker_module()
 
 
 class FakeTab:
-    def __init__(self, selection_text: str = "") -> None:
+    def __init__(
+        self,
+        selection_text: str = "",
+        target_id: str = "t-1",
+        opener_id: str | None = None,
+        url: str = "https://example.com",
+        title: str = "Example",
+    ) -> None:
         self.sent: list[dict[str, Any]] = []
         self.selection_text = selection_text
-        self.target = types.SimpleNamespace(url="https://example.com", title="Example")
+        self.closed = False
+        self.target = types.SimpleNamespace(
+            target_id=target_id,
+            opener_id=opener_id,
+            url=url,
+            title=title,
+        )
 
     async def send(self, cmd: dict[str, Any]) -> Any:
         self.sent.append(cmd)
@@ -100,21 +113,25 @@ class FakeTab:
     async def update_target(self) -> None:
         return None
 
+    async def close(self) -> None:
+        self.closed = True
+
     async def evaluate(self, _expr: str, await_promise: bool = False) -> Any:
         return self.selection_text
 
 
 class WorkerUnitTests(unittest.TestCase):
-    def _make_worker(self, tab: FakeTab) -> Any:
-        w = WORKER_MOD.SessionWorker("/usr/bin/true", "/tmp/zd-u", "/tmp/zd-s", True)
+    def _make_worker(self, tab: FakeTab) -> tuple[Any, Any]:
+        w = WORKER_MOD.BrowserWorker("/usr/bin/true", "/tmp/zd-u", True)
         w.browser = types.SimpleNamespace(tabs=[tab])
-        w.active_tab = tab
+        sess = WORKER_MOD.SessionState("sess-1", "/tmp/zd-s", tab)
+        w.sessions["sess-1"] = sess
 
-        async def noop_capture(_tab: Any) -> None:
+        async def noop_capture(_sess: Any, _tab: Any) -> None:
             return None
 
         w._capture_fallback_frame = noop_capture
-        return w
+        return w, sess
 
     def test_resolve_char_key(self) -> None:
         self.assertEqual(WORKER_MOD._resolve_char_key("a"), ("a", "KeyA", 65, 0))
@@ -132,7 +149,7 @@ class WorkerUnitTests(unittest.TestCase):
 
     def test_dispatch_click_buttons_and_hold_replay(self) -> None:
         tab = FakeTab()
-        w = self._make_worker(tab)
+        w, _ = self._make_worker(tab)
         t0 = time.monotonic()
         asyncio.run(w._dispatch_click(tab, 120.0, 240.0, button="left", click_count=1, hold_ms=45.0))
         elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -148,7 +165,7 @@ class WorkerUnitTests(unittest.TestCase):
 
     def test_dispatch_key_shortcuts_emit_cdp_commands(self) -> None:
         tab = FakeTab()
-        w = self._make_worker(tab)
+        w, _ = self._make_worker(tab)
         expected = [
             ("a", 2, ["selectAll"]),
             ("c", 2, ["copy"]),
@@ -168,15 +185,16 @@ class WorkerUnitTests(unittest.TestCase):
     def test_human_input_text_modes(self) -> None:
         # 1) instant=True -> single insert_text
         tab = FakeTab()
-        w = self._make_worker(tab)
-        asyncio.run(w.handle_human_input({"kind": "text", "text": "pasted!", "instant": True}))
+        w, sess = self._make_worker(tab)
+        asyncio.run(w.handle_human_input(sess, {"kind": "text", "text": "pasted!", "instant": True}))
         self.assertEqual(tab.sent, [{"op": "insert_text", "text": "pasted!"}])
 
         # 2) recorded keystrokes -> replays each keystroke
         tab = FakeTab()
-        w = self._make_worker(tab)
+        w, sess = self._make_worker(tab)
         asyncio.run(
             w.handle_human_input(
+                sess,
                 {
                     "kind": "text",
                     "text": "ab",
@@ -185,7 +203,7 @@ class WorkerUnitTests(unittest.TestCase):
                         {"key": "a", "code": "KeyA", "text": "a", "modifiers": 0, "delayMs": 0, "holdMs": 10},
                         {"key": "b", "code": "KeyB", "text": "b", "modifiers": 0, "delayMs": 20, "holdMs": 10},
                     ],
-                }
+                },
             )
         )
         key_downs = [e["key"] for e in tab.sent if e["op"] == "dispatch_key_event" and e["type_"] == "rawKeyDown"]
@@ -193,18 +211,40 @@ class WorkerUnitTests(unittest.TestCase):
 
         # 3) default (no keystrokes, instant=False) -> _type_human with emoji fallback
         tab = FakeTab()
-        w = self._make_worker(tab)
-        asyncio.run(w.handle_human_input({"kind": "text", "text": "H🚀", "instant": False}))
+        w, sess = self._make_worker(tab)
+        asyncio.run(w.handle_human_input(sess, {"kind": "text", "text": "H🚀", "instant": False}))
         self.assertTrue(any(e.get("op") == "dispatch_key_event" and e.get("key") == "H" for e in tab.sent))
         self.assertTrue(any(e.get("op") == "insert_text" and e.get("text") == "🚀" for e in tab.sent))
 
     def test_ctrl_c_returns_copied_text(self) -> None:
         tab = FakeTab(selection_text="copied value")
-        w = self._make_worker(tab)
+        w, sess = self._make_worker(tab)
         res = asyncio.run(
-            w.handle_human_input({"kind": "key", "key": "c", "code": "KeyC", "modifiers": 2})
+            w.handle_human_input(sess, {"kind": "key", "key": "c", "code": "KeyC", "modifiers": 2})
         )
         self.assertEqual(res.get("copiedText"), "copied value")
+
+    def test_multi_session_tab_isolation_and_popup_adoption(self) -> None:
+        tab_a = FakeTab(target_id="t-a", url="https://a.example")
+        tab_b = FakeTab(target_id="t-b", url="https://b.example")
+        popup_a = FakeTab(target_id="t-a-popup", opener_id="t-a", url="https://a.example/popup")
+
+        w = WORKER_MOD.BrowserWorker("/usr/bin/true", "/tmp/zd-u", True)
+        w.browser = types.SimpleNamespace(tabs=[tab_a, tab_b, popup_a])
+        sess_a = WORKER_MOD.SessionState("sess-a", "/tmp/zd-sa", tab_a)
+        sess_b = WORKER_MOD.SessionState("sess-b", "/tmp/zd-sb", tab_b)
+        w.sessions["sess-a"] = sess_a
+        w.sessions["sess-b"] = sess_b
+
+        res_a = asyncio.run(w.handle_command(sess_a, {"cmd": "tabs"}))
+        res_b = asyncio.run(w.handle_command(sess_b, {"cmd": "tabs"}))
+        self.assertEqual([t["url"] for t in res_a["tabs"]], ["https://a.example", "https://a.example/popup"])
+        self.assertEqual([t["url"] for t in res_b["tabs"]], ["https://b.example"])
+
+        asyncio.run(w.close_session("sess-a"))
+        self.assertTrue(tab_a.closed)
+        self.assertTrue(popup_a.closed)
+        self.assertFalse(tab_b.closed)
 
     def test_build_browser_args_gpu_detection(self) -> None:
         with_gpu = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=True, has_dri=True)
