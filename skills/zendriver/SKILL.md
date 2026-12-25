@@ -14,7 +14,7 @@ bb zendriver open --profile work --json
 bb zendriver open --ephemeral --json
 ```
 
-* By default, sessions use the persistent `default` profile so logins and cookies survive across sessions and threads. Only one active session may hold a given persistent profile at a time; use `--ephemeral` or `--profile <name>` when you need a second concurrent session.
+* By default, sessions use the persistent `default` profile so logins and cookies survive across sessions and threads. If another session is already using that profile, `open` transparently opens a new isolated Chrome window in the same browser process (sharing cookies and logins while keeping tabs, previews, and takeover separate). Use `--ephemeral` or `--profile <name>` when you want isolated cookies/storage.
 * `open` returns `id` (the session UUID) and `previewDirective`, e.g. `::zendriver-preview{session="<uuid>"}`. Copy `previewDirective` into your next response **exactly once** as a standalone line (no backticks or code fence) so the user gets a passive live preview in chat with an optional **Take over** button.
 
 ## Inspect, act, verify loop
@@ -44,7 +44,7 @@ bb zendriver screenshot <session-id> --json
 
 ## Cleanup
 
-Always close sessions when finished so Chrome, `Xvfb`, and the profile lock are released:
+Always close sessions when finished so its window is closed and Chrome/`Xvfb` shut down once the last session on that profile ends:
 
 ```sh
 bb zendriver close <session-id>
