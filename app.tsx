@@ -62,7 +62,7 @@ function rememberPresentedTrigger(sessionId: string, triggerId: string) {
 
 function setOverlay(target: OverlayTarget | null) {
   activeOverlay = target;
-  for (const listener of [...overlayListeners]) listener();
+  for (const listener of Array.from(overlayListeners)) listener();
 }
 
 function subscribeOverlay(listener: () => void) {

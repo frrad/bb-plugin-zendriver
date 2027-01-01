@@ -17,10 +17,13 @@ Before committing or pushing, run the same checks as `.github/workflows/ci.yml`:
 
 ```bash
 npm run typecheck
+npm run lint
+npm test
 npm run build
+npx --no-install bb plugin publish --check
 ```
 
-Validate the embedded Python worker (`py_compile` + `ty`):
+Validate the embedded Python worker (`py_compile` + `ruff` + `ty`):
 
 ```bash
 node -e '
@@ -31,6 +34,7 @@ node -e '
   fs.writeFileSync("/tmp/zendriver_worker_check.py", m[1]);
 '
 python3 -m py_compile /tmp/zendriver_worker_check.py
+uvx ruff check --isolated --select E,F,B,UP --ignore E501 /tmp/zendriver_worker_check.py tests/test_worker.py
 uvx ty check --python ~/.bb-machines/*/plugins/zendriver/host-data/runtime/venv/bin/python /tmp/zendriver_worker_check.py
 rm -f /tmp/zendriver_worker_check.py
 ```
@@ -74,3 +78,11 @@ Once installed on `@dev` (or `@main`), subsequent pushes update in place with `b
    ```bash
    bb zendriver close <session-id>
    ```
+
+## Releasing & BB Marketplace
+
+This plugin is listed on the BB Marketplace (`github:frrad/bb-plugin-zendriver`, topic `bb-plugin`).
+
+- To ship a new release, bump `version` in `package.json` (and `package-lock.json`), run `bb plugin publish --check`, and merge to `main`.
+- After the `check` job passes on `main`, the `auto-tag` job in `.github/workflows/ci.yml` automatically creates tag `v<version>` and a GitHub Release if that tag does not already exist.
+- The BB Marketplace crawler picks up new `vX.Y.Z` tags within ~30 minutes; verify at `https://getbb.app/marketplace/index/v1/report.json`.
