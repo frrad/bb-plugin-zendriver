@@ -74,3 +74,11 @@ Once installed on `@dev` (or `@main`), subsequent pushes update in place with `b
    ```bash
    bb zendriver close <session-id>
    ```
+
+## Releasing & BB Marketplace
+
+This plugin is listed on the BB Marketplace (`github:frrad/bb-plugin-zendriver`, topic `bb-plugin`).
+
+- To ship a new release, bump `version` in `package.json` (and `package-lock.json`), run `bb plugin publish --check`, and merge to `main`.
+- After the `check` job passes on `main`, the `auto-tag` job in `.github/workflows/ci.yml` automatically creates tag `v<version>` and a GitHub Release if that tag does not already exist.
+- The BB Marketplace crawler picks up new `vX.Y.Z` tags within ~30 minutes; verify at `https://getbb.app/marketplace/index/v1/report.json`.
