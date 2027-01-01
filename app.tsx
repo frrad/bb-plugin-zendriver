@@ -136,7 +136,17 @@ function useLivePreview(opts: {
   } = opts;
   const rpc = useRpc<typeof appRpcContract>();
   const [frame, setFrame] = useState<PreviewFrame | null>(initialFrame);
-  const [session, setSession] = useState<SessionInfo | null>(initialSession);
+  const [session, storeSession] = useState<SessionInfo | null>(initialSession);
+  const setSession = useCallback((next: SessionInfo) => {
+    storeSession((previous) => {
+      if (next.state !== "ready") return next;
+      if (previous && (
+        previous.state !== "ready" ||
+        (previous.controlRevision ?? 0) > (next.controlRevision ?? 0)
+      )) return previous;
+      return next;
+    });
+  }, []);
   const [status, setStatus] = useState<PreviewStatus>(
     initialFrame ? "live" : "connecting",
   );
@@ -189,7 +199,7 @@ function useLivePreview(opts: {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [enabled, pollFloorMs, rpc, sessionId, size, terminal, threadId]);
+  }, [enabled, pollFloorMs, rpc, sessionId, setSession, size, terminal, threadId]);
 
   return { frame, session, setSession, status };
 }
@@ -238,16 +248,25 @@ function ZendriverPreviewCard({
   const isOverlayOpen = overlay?.sessionId === sessionId;
   const regionId = useId();
   const buttonId = useId();
+  const openedTriggerId = useRef<string | null>(null);
 
   const { frame, session, status } = useLivePreview({
     threadId,
     sessionId,
-    enabled: docVisible && inView && expandedCard && !isOverlayOpen,
+    enabled: docVisible && inView && !isOverlayOpen,
     size: "thumbnail",
     pollFloorMs: 450,
     initialFrame: null,
     initialSession: null,
   });
+
+  useEffect(() => {
+    const trigger = session?.trigger;
+    if (!docVisible || !inView || overlay || activeOverlay || !trigger ||
+        session.state !== "ready" || openedTriggerId.current === trigger.id) return;
+    openedTriggerId.current = trigger.id;
+    setOverlay({ threadId, sessionId, initialFrame: frame, initialSession: session });
+  }, [docVisible, inView, overlay, session, threadId, sessionId, frame]);
 
   const title = displayTitle(frame);
   const shortUrl = frame ? formatShortUrl(frame.url) : "";
@@ -282,7 +301,9 @@ function ZendriverPreviewCard({
               </span>
             ) : null}
           </span>
-          <StatusBadge status={status} controlMode={session?.controlMode} />
+          {session?.state === "ready" && session.trigger ? (
+            <span className="shrink-0 text-xs text-amber-600">Takeover needed</span>
+          ) : <StatusBadge status={status} controlMode={session?.controlMode} />}
           <Icon
             name="ChevronDown"
             className={cn(
@@ -515,6 +536,7 @@ function OverlayBody({
         threadId: target.threadId,
         sessionId: target.sessionId,
         controlMode: next,
+        expectedTriggerId: session?.trigger?.id,
       });
       setSession(updated);
     } catch (err) {
@@ -970,6 +992,12 @@ function OverlayBody({
         </div>
       </DialogHeader>
 
+      {session?.state === "ready" && session.trigger ? (
+        <p role="status" className="text-xs">
+          Complete the browser step for {session.trigger.ruleId}, then click Hand back to agent.
+        </p>
+      ) : null}
+
       {/* Optional interactive navigation bar (only shown during Take over) */}
       {interactive ? (
         <form onSubmit={handleNavigate} className="flex items-center gap-1.5">
@@ -1172,7 +1200,7 @@ function ZendriverPreviewOverlay() {
 
   const handleOpenChange = (open: boolean) => {
     if (!open && target) {
-      // Automatically hand control back to the agent when closing the overlay
+      // Manual takeovers end on close. Triggered takeovers require their event ID.
       void rpc
         .call("setControlMode", {
           threadId: target.threadId,

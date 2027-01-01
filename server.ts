@@ -5,6 +5,7 @@ import {
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   DIRECTIVE_NAME,
@@ -12,6 +13,7 @@ import {
   hostContract,
   profileNameSchema,
   sessionSchema,
+  triggerRulesSchema,
   type AgentCommand,
   type SessionInfo,
 } from "./src/contract.js";
@@ -79,6 +81,11 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
       label: "Ignore GPU blocklist (enables WebGL under Xvfb)",
       default: true,
     },
+    takeoverTriggers: {
+      type: "string",
+      label: "Takeover triggers (JSON array)",
+      default: "[]",
+    },
   });
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
@@ -131,6 +138,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
     liveSessions.delete(rec.session.id);
     rec.session.state = finalState;
     rec.session.controlMode = "agent";
+    delete rec.session.trigger;
     await save(rec);
     await host
       .call(
@@ -190,6 +198,15 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
     );
   }
 
+  function requireReady(rec: StoredSession): void {
+    if (rec.session.state !== "ready" || Date.now() >= rec.session.expiresAt) {
+      throw new PluginCliError("Session is stopped or expired; open a new session.", {
+        code: "session_unavailable",
+        hint: "Run `bb zendriver open` to start a new session.",
+      });
+    }
+  }
+
   async function runAgentAction(
     threadId: string,
     sessionId: string,
@@ -198,16 +215,24 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
     signal?: AbortSignal,
   ) {
     const rec = await getOwned(threadId, sessionId);
-    if (
-      rec.session.state !== "ready" ||
-      Date.now() >= rec.session.expiresAt
-    ) {
-      throw new PluginCliError("Session is stopped or expired; open a new session.", {
-        code: "session_unavailable",
-        hint: "Run `bb zendriver open` to start a new session.",
-      });
+    requireReady(rec);
+    await touch(rec);
+    const result = await host.call(
+      "command",
+      { sessionId, action, timeoutMs },
+      { hostId: rec.session.hostId, signal, timeoutMs: timeoutMs + 10_000 },
+    );
+    if (result.interruption?.trigger) {
+      const { trigger, commandRan } = result.interruption;
+      throw new PluginCliError(
+        `Browser paused for takeover (trigger '${trigger.ruleId}'). ${commandRan ? "The command ran before the pause." : "The command was blocked."}`,
+        {
+          code: "trigger_paused",
+          hint: `Run \`bb zendriver wait-for-handback ${sessionId} --json\` and take a fresh snapshot after handback.`,
+        },
+      );
     }
-    if (rec.session.controlMode === "human") {
+    if (result.interruption) {
       throw new PluginCliError(
         "Human takeover is currently active on this browser session.",
         {
@@ -216,17 +241,6 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
         },
       );
     }
-
-    await touch(rec);
-    const result = await host.call(
-      "command",
-      { sessionId, action, timeoutMs },
-      {
-        hostId: rec.session.hostId,
-        signal,
-        timeoutMs: timeoutMs + 10_000,
-      },
-    );
     await touch(rec);
     return { ...result, hostId: rec.session.hostId };
   }
@@ -256,7 +270,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
       ) {
         return { session: rec.session, frame: null };
       }
-      const { frame } = await host.call(
+      const { frame, control } = await host.call(
         "preview",
         {
           sessionId,
@@ -266,33 +280,33 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
         },
         { hostId: rec.session.hostId, signal: shutdown.signal },
       );
-      return { session: rec.session, frame };
+      if (rec.session.state !== "ready") return { session: rec.session, frame: null };
+      return { session: { ...rec.session, ...control }, frame };
     },
 
-    async setControlMode({ threadId, sessionId, controlMode }) {
+    async setControlMode({ threadId, sessionId, controlMode, expectedTriggerId }) {
       const rec = await getOwned(threadId, sessionId);
-      if (rec.session.state !== "ready") {
-        throw new Error("Session is no longer active");
-      }
-      rec.session.controlMode = controlMode;
+      requireReady(rec);
+      const control = await host.call(
+        "setControlMode",
+        { sessionId, controlMode, expectedTriggerId },
+        { hostId: rec.session.hostId, signal: shutdown.signal, timeoutMs: 140_000 },
+      );
+      requireReady(rec);
       await touch(rec);
-      return rec.session;
+      return { ...rec.session, ...control };
     },
 
     async humanInput({ threadId, sessionId, action }) {
       const rec = await getOwned(threadId, sessionId);
-      if (rec.session.state !== "ready") {
-        throw new Error("Session is no longer active");
-      }
-      if (rec.session.controlMode !== "human") {
-        throw new Error("Click 'Take over' before interacting with the browser.");
-      }
-      await touch(rec);
-      return await host.call(
+      requireReady(rec);
+      const result = await host.call(
         "humanInput",
         { sessionId, action },
         { hostId: rec.session.hostId, signal: shutdown.signal },
       );
+      if (rec.session.state === "ready") await touch(rec);
+      return result;
     },
 
     async close({ threadId, sessionId }) {
@@ -369,12 +383,25 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
               placeholder: "https://...",
               description: "Optional initial URL to open",
             },
+            triggers: {
+              type: "string",
+              placeholder: "json-array",
+              description: "Replace the configured takeover triggers for this session",
+            },
             thread: threadOpt,
             json: jsonOpt,
           },
           async run(input, ctx) {
             const threadId = resolveThreadId(input.options.thread, ctx);
             const cfg = await settings.get();
+            let triggers: z.infer<typeof triggerRulesSchema>;
+            try {
+              triggers = triggerRulesSchema.parse(JSON.parse(input.options.triggers ?? cfg.takeoverTriggers));
+            } catch (err) {
+              throw new PluginCliError(`Invalid takeover triggers: ${err instanceof Error ? err.message : String(err)}`, {
+                code: "invalid_triggers",
+              });
+            }
             const hostId = await resolveHostId(
               input.options.machine,
               threadId,
@@ -419,6 +446,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
                 browserPath,
                 useXvfb: true,
                 ignoreGpuBlocklist: cfg.ignoreGpuBlocklist,
+                triggers,
               },
               { hostId, signal: ctx.signal, timeoutMs: 45_000 },
             );
@@ -428,27 +456,57 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
 
             let url = "about:blank";
             let title = "";
-            if (input.options.url) {
-              const nav = await host.call(
-                "command",
-                {
-                  sessionId: id,
-                  action: { cmd: "goto", url: input.options.url },
-                  timeoutMs: 30_000,
-                },
-                { hostId, signal: ctx.signal, timeoutMs: 40_000 },
-              );
-              url = nav.url;
-              title = nav.title;
+            try {
+              if (input.options.url) {
+                const nav = await host.call(
+                  "command",
+                  {
+                    sessionId: id,
+                    action: { cmd: "goto", url: input.options.url },
+                    timeoutMs: 30_000,
+                  },
+                  { hostId, signal: ctx.signal, timeoutMs: 40_000 },
+                );
+                url = nav.url;
+                title = nav.title;
+              }
+              const control = await host.call("controlState", { sessionId: id }, { hostId, signal: ctx.signal });
+              return { exitCode: 0, stdout: JSON.stringify({
+                ...session, ...control, url, title, previewDirective: previewDirectiveFor(id),
+              }) };
+            } catch (err) {
+              await closeSession(rec);
+              throw err;
             }
+          },
+        }),
 
-            const out = {
-              ...session,
-              url,
-              title,
-              previewDirective: previewDirectiveFor(id),
-            };
-            return { exitCode: 0, stdout: JSON.stringify(out) };
+        "wait-for-handback": cliCommand({
+          summary: "Wait for the user to hand control back to the agent",
+          positionals: [sessionArg],
+          options: {
+            thread: threadOpt,
+            json: jsonOpt,
+            seconds: { type: "integer", min: 1, max: 55, default: 20, description: "Maximum wait in seconds" },
+          },
+          async run(input, ctx) {
+            const threadId = resolveThreadId(input.options.thread, ctx);
+            const sessionId = input.positionals["session-id"];
+            const rec = await getOwned(threadId, sessionId);
+            const deadline = Date.now() + input.options.seconds * 1000;
+            for (;;) {
+              requireReady(rec);
+              const control = await host.call("controlState", { sessionId }, {
+                hostId: rec.session.hostId, signal: ctx.signal, timeoutMs: 5000,
+              });
+              const resumed = control.controlMode === "agent";
+              if (resumed || Date.now() >= deadline) {
+                return { exitCode: 0, stdout: input.options.json
+                  ? JSON.stringify({ resumed, ...control })
+                  : resumed ? "The agent has control." : "The browser is still waiting for handback." };
+              }
+              await delay(Math.min(500, Math.max(0, deadline - Date.now())), undefined, { signal: ctx.signal });
+            }
           },
         }),
 

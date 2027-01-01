@@ -35,4 +35,26 @@ bb zendriver screenshot <session-id> --json
 bb zendriver close <session-id>
 ```
 
+### Takeover triggers
+
+Configure a JSON array in the plugin's **Takeover triggers (JSON array)** setting to use those rules for new sessions. Pass `--triggers` with a JSON array to replace the defaults for a single session.
+
+```bash
+bb zendriver open --url "https://example.com/login" --triggers '[
+  {
+    "id": "sign-in-verification",
+    "when": {
+      "hostname": "example.com",
+      "pathPrefix": "/login",
+      "visibleSelector": "#verification-dialog"
+    },
+    "action": "takeover"
+  }
+]' --json
+```
+
+The first rule that matches the active tab wins. Use an exact lowercase hostname, an optional URL path prefix, and a CSS selector for a visible element in the top-level document. For a prompt inside an iframe, you can match the iframe element itself. Replace the example rule with selectors from your own workflow.
+
+When a rule matches, Zendriver pauses agent commands and opens the Take over overlay once the inline preview is visible. Complete the step and click **Hand back to agent**. If a rule still matches, the overlay tells you which one. You can close and reopen the overlay while the agent is paused. Use `bb zendriver wait-for-handback <session-id> --json` to check whether the agent can resume.
+
 See [skills/zendriver/SKILL.md](./skills/zendriver/SKILL.md) for the full agent workflow.

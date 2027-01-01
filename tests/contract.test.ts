@@ -5,6 +5,7 @@ import {
   appRpcContract,
   hostContract,
   humanInputActionSchema,
+  triggerRulesSchema,
 } from "../src/contract.ts";
 
 describe("humanInputActionSchema", () => {
@@ -76,6 +77,21 @@ describe("humanInputActionSchema", () => {
       assert.equal(parsed.instant, false);
       assert.equal(parsed.submit, false);
     }
+  });
+});
+
+describe("takeover rules", () => {
+  const rule = {
+    id: "sign-in",
+    action: "takeover",
+    when: { hostname: "example.com", pathPrefix: "/login", visibleSelector: "#verify" },
+  };
+
+  it("preserves valid rules and rejects duplicate IDs and unknown actions", () => {
+    assert.deepEqual(triggerRulesSchema.parse([rule]), [rule]);
+    assert.throws(() => triggerRulesSchema.parse([rule, rule]));
+    assert.throws(() => triggerRulesSchema.parse([{ ...rule, action: "unknown" }]));
+    assert.throws(() => triggerRulesSchema.parse([{ ...rule, when: { visibleSelector: "#verify" } }]));
   });
 });
 

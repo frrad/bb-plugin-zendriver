@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest.mock import AsyncMock
 from pathlib import Path
 from typing import Any
 
@@ -260,6 +261,58 @@ class WorkerUnitTests(unittest.TestCase):
         disabled = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=False, has_dri=True)
         self.assertNotIn("--ignore-gpu-blocklist", disabled)
         self.assertNotIn("--use-gl=angle", disabled)
+
+
+class TakeoverTriggerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.worker = WORKER_MOD.BrowserWorker("", "", False)
+        self.rule = {
+            "id": "verify", "action": "takeover",
+            "when": {"hostname": "example.com", "visibleSelector": "#verify"},
+        }
+        self.session = WORKER_MOD.SessionState("session", temp_dir.name, FakeTab(), [self.rule])
+        self.worker._match_trigger = AsyncMock(return_value=None)
+        self.worker.handle_command = AsyncMock(return_value={"ok": True, "url": "", "title": ""})
+
+    async def test_post_command_trigger_blocks_queued_command_and_requires_handback(self) -> None:
+        self.worker._match_trigger.side_effect = [None, self.rule]
+        first, queued = await asyncio.gather(
+            self.worker.run_command(self.session, {"cmd": "click"}),
+            self.worker.run_command(self.session, {"cmd": "type"}),
+        )
+        trigger = first["interruption"]["trigger"]
+        self.assertTrue(first["interruption"]["commandRan"])
+        self.assertEqual(queued["interruption"], {"trigger": trigger, "commandRan": False})
+        self.worker.handle_command.assert_awaited_once_with(self.session, {"cmd": "click"})
+
+        self.worker._match_trigger.side_effect = None
+        self.worker._match_trigger.return_value = self.rule
+        await self.worker.set_control_mode(self.session, "agent", None)
+        with self.assertRaisesRegex(RuntimeError, "still matches"):
+            await self.worker.set_control_mode(self.session, "agent", trigger["id"])
+        self.assertEqual(self.session.control_mode, "human")
+
+        self.worker._match_trigger.return_value = None
+        resumed = await self.worker.set_control_mode(self.session, "agent", trigger["id"])
+        self.assertEqual(resumed, {"controlMode": "agent", "controlRevision": 2, "trigger": None})
+        result = await self.worker.run_command(self.session, {"cmd": "snapshot"})
+        self.assertTrue(result["ok"])
+        self.assertNotIn("interruption", result)
+
+    async def test_idle_trigger_stops_agent_without_an_open_preview(self) -> None:
+        self.worker._match_trigger.return_value = self.rule
+        watch = asyncio.create_task(self.worker._watch_triggers(self.session))
+        try:
+            await asyncio.wait_for(self.session.frame_event.wait(), timeout=2)
+            self.assertEqual(self.session.trigger["ruleId"], "verify")
+            result = await self.worker.run_command(self.session, {"cmd": "click"})
+            self.assertFalse(result["interruption"]["commandRan"])
+            self.worker.handle_command.assert_not_awaited()
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
 
 
 if __name__ == "__main__":
