@@ -26,11 +26,17 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
+      - name: Lint TypeScript / React (oxlint)
+        run: npm run lint
+
       - name: Run unit tests (contract + Python worker)
         run: npm test
 
       - name: Build BB plugin bundles (dev deps)
         run: npm run build
+
+      - name: Check BB marketplace listing metadata
+        run: npx --no-install bb plugin publish --check
 
       - name: Verify production-only git install build
         run: |
@@ -42,7 +48,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Extract and check embedded Python worker (py_compile + ty)
+      - name: Extract and check embedded Python worker (py_compile + ruff + ty)
         run: |
           node -e '
             const fs = require("node:fs");
@@ -52,6 +58,7 @@ jobs:
             fs.writeFileSync("/tmp/zendriver_worker.py", m[1]);
           '
           python3 -m py_compile /tmp/zendriver_worker.py
+          uvx ruff check --isolated --select E,F,B,UP --ignore E501 /tmp/zendriver_worker.py tests/test_worker.py
           uv venv /tmp/zd-ci-venv
           uv pip install --python /tmp/zd-ci-venv/bin/python zendriver==0.20.1
           uvx ty check --python /tmp/zd-ci-venv/bin/python /tmp/zendriver_worker.py

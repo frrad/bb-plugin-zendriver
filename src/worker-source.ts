@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.2.3";
+export const WORKER_VERSION = "0.2.4";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -694,7 +694,7 @@ class BrowserWorker:
             ev = sess.frame_event
             try:
                 await asyncio.wait_for(ev.wait(), timeout=wait_ms / 1000.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
         if sess.latest_frame is not None and sess.latest_frame["sequence"] > after_seq:
@@ -1349,7 +1349,7 @@ async def serve(worker: BrowserWorker) -> None:
                         worker.run_command(sess, params["action"]),
                         timeout=int(params["timeoutMs"]) / 1000,
                     )
-                except (asyncio.TimeoutError, TimeoutError) as exc:
+                except TimeoutError as exc:
                     raise RuntimeError("Browser command timed out.") from exc
             elif method == "controlState":
                 result = worker._get_session(str(params["sessionId"])).control_state()
