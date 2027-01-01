@@ -15,6 +15,29 @@ export const profileNameSchema = z
   .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, "Profile name must be alphanumeric with . _ -");
 
 export const controlModeSchema = z.enum(["agent", "human"]);
+export const triggerRulesSchema = z.array(z.strictObject({
+  id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
+  when: z.strictObject({
+    hostname: z.string().max(253).regex(/^[a-z0-9.-]+$/),
+    pathPrefix: z.string().max(1024).startsWith("/").optional(),
+    visibleSelector: z.string().trim().min(1).max(512),
+  }),
+  action: z.literal("takeover"),
+})).max(32).refine(
+  (rules) => new Set(rules.map((rule) => rule.id)).size === rules.length,
+  "Trigger IDs must be unique",
+);
+const triggerEventSchema = z.strictObject({
+  id: z.string().uuid(),
+  ruleId: z.string().min(1).max(64),
+  action: z.literal("takeover"),
+});
+export const controlStateSchema = z.strictObject({
+  controlMode: controlModeSchema,
+  controlRevision: z.number().int().nonnegative(),
+  trigger: triggerEventSchema.nullable(),
+});
+export type ControlState = z.infer<typeof controlStateSchema>;
 export const sessionStateSchema = z.enum(["ready", "stopped", "closed"]);
 export const previewSizeSchema = z.enum(["thumbnail", "full"]);
 
@@ -27,6 +50,8 @@ export const sessionSchema = z
     ephemeral: z.boolean(),
     state: sessionStateSchema,
     controlMode: controlModeSchema,
+    controlRevision: controlStateSchema.shape.controlRevision.optional(),
+    trigger: triggerEventSchema.nullable().optional(),
     createdAt: z.number().int(),
     expiresAt: z.number().int(),
   })
@@ -74,6 +99,10 @@ export const actionResultSchema = z
     text: z.string().max(200_000).optional(),
     screenshot: screenshotResultSchema.optional(),
     tabs: z.array(tabInfoSchema).max(64).optional(),
+    interruption: z.strictObject({
+      trigger: triggerEventSchema.nullable(),
+      commandRan: z.boolean(),
+    }).optional(),
   })
   .strict();
 
@@ -237,6 +266,7 @@ export const hostContract = defineRpcContract({
         browserPath: z.string().max(512).optional(),
         useXvfb: z.boolean().default(true),
         ignoreGpuBlocklist: z.boolean().default(true),
+        triggers: triggerRulesSchema.default([]),
       })
       .strict(),
     output: z
@@ -272,11 +302,24 @@ export const hostContract = defineRpcContract({
       })
       .strict(),
   },
+  controlState: {
+    input: z.object({ sessionId: sessionIdSchema }).strict(),
+    output: controlStateSchema,
+  },
+  setControlMode: {
+    input: z.strictObject({
+      sessionId: sessionIdSchema,
+      controlMode: controlModeSchema,
+      expectedTriggerId: z.string().uuid().optional(),
+    }),
+    output: controlStateSchema,
+  },
   preview: {
     input: z
       .object({
         sessionId: sessionIdSchema,
         afterSequence: z.number().int().nonnegative(),
+        afterControlRevision: z.number().int().nonnegative().optional(),
         waitMs: z.number().int().min(0).max(10_000),
         size: previewSizeSchema,
       })
@@ -284,6 +327,7 @@ export const hostContract = defineRpcContract({
     output: z
       .object({
         frame: previewFrameSchema.nullable(),
+        control: controlStateSchema.optional(),
       })
       .strict(),
   },
@@ -301,6 +345,7 @@ export const appRpcContract = defineRpcContract({
         threadId: threadIdSchema,
         sessionId: sessionIdSchema,
         afterSequence: z.number().int().nonnegative().default(0),
+        afterControlRevision: z.number().int().nonnegative().optional(),
         size: previewSizeSchema.default("thumbnail"),
       })
       .strict(),
@@ -317,6 +362,7 @@ export const appRpcContract = defineRpcContract({
         threadId: threadIdSchema,
         sessionId: sessionIdSchema,
         controlMode: controlModeSchema,
+        expectedTriggerId: z.string().uuid().optional(),
       })
       .strict(),
     output: sessionSchema,

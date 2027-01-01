@@ -5,7 +5,7 @@ import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
-import { hostContract } from "./src/contract.js";
+import { hostContract, type ActionResult, type ControlState } from "./src/contract.js";
 import { WORKER_PY, WORKER_VERSION } from "./src/worker-source.js";
 
 const execFileAsync = promisify(execFile);
@@ -557,7 +557,7 @@ export default experimental_defineHostEntry({
     },
 
     async open(
-      { sessionId, profile, ephemeral, browserPath, useXvfb, ignoreGpuBlocklist },
+      { sessionId, profile, ephemeral, browserPath, useXvfb, ignoreGpuBlocklist, triggers },
       context,
     ) {
       if (sessionToRuntime.has(sessionId)) {
@@ -592,7 +592,7 @@ export default experimental_defineHostEntry({
         const res = await sendWorkerRpc(
           runtime,
           "createSession",
-          { sessionId, screenshotDir },
+          { sessionId, screenshotDir, triggers },
           30_000,
         );
         return res as { url: string; title: string };
@@ -615,22 +615,22 @@ export default experimental_defineHostEntry({
       const res = await sendWorkerRpc(
         runtime,
         "command",
-        { sessionId, action },
-        timeoutMs,
+        { sessionId, action, timeoutMs },
+        timeoutMs + 5000,
       );
-      return res as {
-        ok: boolean;
-        url: string;
-        title: string;
-        text?: string;
-        screenshot?: {
-          path: string;
-          mimeType: "image/jpeg";
-          width: number;
-          height: number;
-        };
-        tabs?: { index: number; active: boolean; url: string; title: string }[];
-      };
+      return res as ActionResult;
+    },
+
+    async controlState({ sessionId }) {
+      const runtime = sessionToRuntime.get(sessionId);
+      if (!runtime) throw new Error("Session is not running on this host.");
+      return await sendWorkerRpc(runtime, "controlState", { sessionId }, 5000) as ControlState;
+    },
+
+    async setControlMode(input) {
+      const runtime = sessionToRuntime.get(input.sessionId);
+      if (!runtime) throw new Error("Session is not running on this host.");
+      return await sendWorkerRpc(runtime, "setControlMode", input, 135_000) as ControlState;
     },
 
     async humanInput({ sessionId, action }) {
@@ -647,7 +647,7 @@ export default experimental_defineHostEntry({
       return res as { ok: boolean; url: string; title: string; copiedText?: string };
     },
 
-    async preview({ sessionId, afterSequence, waitMs, size }) {
+    async preview({ sessionId, afterSequence, afterControlRevision, waitMs, size }) {
       const runtime = sessionToRuntime.get(sessionId);
       if (!runtime) {
         return { frame: null };
@@ -655,10 +655,11 @@ export default experimental_defineHostEntry({
       const res = await sendWorkerRpc(
         runtime,
         "preview",
-        { sessionId, afterSequence, waitMs, size },
+        { sessionId, afterSequence, afterControlRevision, waitMs, size },
         waitMs + 5000,
       );
       return res as {
+        control: ControlState;
         frame: {
           sequence: number;
           mimeType: "image/jpeg";

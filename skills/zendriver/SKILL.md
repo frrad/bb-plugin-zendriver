@@ -41,6 +41,8 @@ bb zendriver screenshot <session-id> --json
 
 * The user's inline preview is passive by default. If you hit a login, 2FA, or manual verification step, ask the user to expand the preview card and click **Take over**.
 * While **Take over** is active, CLI actions return `human_control_active` so you never fight the user's taps/clicks. Wait for the user to finish and click **Hand back to agent**, then continue.
+* A configured takeover rule can switch control automatically. For `trigger_paused`, tell the user what step needs attention and run `bb zendriver wait-for-handback <session-id> --json`. Resume once it reports `"resumed": true`. Take a fresh snapshot before your next action, since the interrupted command may have run before the trigger matched. (If `open --url` lands directly on a matching page, `open` still exits `0` so you receive `id` and `previewDirective`, with `"controlMode": "human"` and `"trigger"` set in the JSON output.)
+* When the user supplies rules, pass them as a JSON array to `open --triggers` for that session. A rule has a unique `id`, `action: "takeover"`, and `when` with an exact lowercase `hostname`, an optional `pathPrefix`, and a `visibleSelector`.
 
 ## Cleanup
 
