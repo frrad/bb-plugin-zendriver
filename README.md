@@ -12,7 +12,7 @@ Stealth headed Google Chrome browser sessions for [BB](https://getbb.app), power
 ## Host Requirements
 
 - Official **Google Chrome** (`google-chrome-stable` / `google-chrome` on Linux, `Google Chrome.app` on macOS), or an explicit `browserPath` in plugin settings.
-- **`Xvfb`** on Linux hosts:
+- **`Xvfb`** on Linux hosts (or set the plugin's `useXvfb` option to `false` to use an existing X11 `DISPLAY`):
   ```bash
   sudo apt install -y xvfb
   ```

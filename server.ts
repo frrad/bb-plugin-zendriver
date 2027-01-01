@@ -76,6 +76,11 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
       default: 30,
       experimental_schema: z.number().int().min(5).max(240),
     },
+    useXvfb: {
+      type: "boolean",
+      label: "Run headed Chrome in Xvfb (Linux); off uses existing DISPLAY",
+      default: true,
+    },
     ignoreGpuBlocklist: {
       type: "boolean",
       label: "Ignore GPU blocklist (enables WebGL under Xvfb)",
@@ -446,7 +451,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
                 profile,
                 ephemeral,
                 browserPath,
-                useXvfb: true,
+                useXvfb: cfg.useXvfb,
                 ignoreGpuBlocklist: cfg.ignoreGpuBlocklist,
                 triggers,
               },

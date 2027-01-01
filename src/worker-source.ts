@@ -241,6 +241,8 @@ def _build_browser_args(ignore_gpu_blocklist: bool, has_dri: bool | None = None)
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    if sys.platform == "linux":
+        browser_args.append("--ozone-platform=x11")
     if ignore_gpu_blocklist:
         browser_args.append("--ignore-gpu-blocklist")
         if has_dri if has_dri is not None else _has_dri_render_node():
