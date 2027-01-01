@@ -262,7 +262,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
 
   // Frontend RPC handlers
   bb.rpc.register(appRpcContract, {
-    async preview({ threadId, sessionId, afterSequence, size }) {
+    async preview({ threadId, sessionId, afterSequence, afterControlRevision, size }) {
       const rec = await getOwned(threadId, sessionId);
       if (
         rec.session.state !== "ready" ||
@@ -275,6 +275,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
         {
           sessionId,
           afterSequence,
+          afterControlRevision,
           waitMs: PREVIEW_WAIT_MS,
           size,
         },
@@ -396,7 +397,8 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
             const cfg = await settings.get();
             let triggers: z.infer<typeof triggerRulesSchema>;
             try {
-              triggers = triggerRulesSchema.parse(JSON.parse(input.options.triggers ?? cfg.takeoverTriggers));
+              const rawTriggers = input.options.triggers ?? (cfg.takeoverTriggers.trim() || "[]");
+              triggers = triggerRulesSchema.parse(JSON.parse(rawTriggers));
             } catch (err) {
               throw new PluginCliError(`Invalid takeover triggers: ${err instanceof Error ? err.message : String(err)}`, {
                 code: "invalid_triggers",

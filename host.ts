@@ -647,7 +647,7 @@ export default experimental_defineHostEntry({
       return res as { ok: boolean; url: string; title: string; copiedText?: string };
     },
 
-    async preview({ sessionId, afterSequence, waitMs, size }) {
+    async preview({ sessionId, afterSequence, afterControlRevision, waitMs, size }) {
       const runtime = sessionToRuntime.get(sessionId);
       if (!runtime) {
         return { frame: null };
@@ -655,7 +655,7 @@ export default experimental_defineHostEntry({
       const res = await sendWorkerRpc(
         runtime,
         "preview",
-        { sessionId, afterSequence, waitMs, size },
+        { sessionId, afterSequence, afterControlRevision, waitMs, size },
         waitMs + 5000,
       );
       return res as {

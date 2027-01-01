@@ -145,6 +145,7 @@ function useLivePreview(opts: {
   const rpc = useRpc<typeof appRpcContract>();
   const [frame, setFrame] = useState<PreviewFrame | null>(initialFrame);
   const [session, storeSession] = useState<SessionInfo | null>(initialSession);
+  const controlRevisionRef = useRef<number | undefined>(initialSession?.controlRevision);
   const setSession = useCallback((next: SessionInfo) => {
     storeSession((previous) => {
       if (next.state !== "ready") return next;
@@ -152,6 +153,9 @@ function useLivePreview(opts: {
         previous.state !== "ready" ||
         (previous.controlRevision ?? 0) > (next.controlRevision ?? 0)
       )) return previous;
+      if (next.controlRevision !== undefined) {
+        controlRevisionRef.current = next.controlRevision;
+      }
       return next;
     });
   }, []);
@@ -175,6 +179,7 @@ function useLivePreview(opts: {
           threadId,
           sessionId,
           afterSequence: seqRef.current,
+          afterControlRevision: controlRevisionRef.current,
           size,
         });
         if (cancelled) return;
@@ -502,6 +507,10 @@ function OverlayBody({
   });
 
   const interactive = isHuman(session);
+  useEffect(() => {
+    if (open) setError(null);
+  }, [open]);
+
   useEffect(() => {
     if (open && session?.trigger) rememberPresentedTrigger(target.sessionId, session.trigger.id);
   }, [open, session?.trigger, target.sessionId]);

@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.2.2";
+export const WORKER_VERSION = "0.2.3";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -402,7 +402,7 @@ class BrowserWorker:
                         catch { return true; }
                     }))(""" + selectors + ")",
                 ), timeout=2)
-                if isinstance(invalid, int) and invalid >= 0:
+                if type(invalid) is int and invalid >= 0:
                     raise ValueError(f"Invalid CSS selector in trigger '{sess.triggers[invalid]['id']}'")
             await self._ensure_page_info(sess)
             meta = await self._page_meta(sess)
@@ -570,9 +570,12 @@ class BrowserWorker:
             if sess.latest_frame is None:
                 await self._capture_fallback_frame(sess, tab)
 
-    async def _match_trigger(self, sess: SessionState) -> dict[str, Any] | None:
+    async def _match_trigger(
+        self, sess: SessionState, tab: zd.Tab | None = None,
+    ) -> dict[str, Any] | None:
         if not sess.triggers:
             return None
+        target_tab = tab if tab is not None else self._tab(sess)
         expression = """((rules) => rules.findIndex(({ when }) => {
             if (location.hostname !== when.hostname) return false;
             if (when.pathPrefix && !location.pathname.startsWith(when.pathPrefix)) return false;
@@ -585,16 +588,16 @@ class BrowserWorker:
             }
             return false;
         }))(""" + json.dumps(sess.triggers) + ")"
-        index = await asyncio.wait_for(self._tab(sess).evaluate(expression), timeout=1)
-        return sess.triggers[index] if isinstance(index, int) and index >= 0 else None
+        index = await asyncio.wait_for(target_tab.evaluate(expression), timeout=1)
+        return sess.triggers[index] if type(index) is int and index >= 0 else None
 
     async def _check_triggers(self, sess: SessionState) -> None:
         if not sess.triggers or sess.control_mode != "agent":
             return
         revision = sess.control_revision
-        tab = sess.active_tab
         try:
-            rule = await self._match_trigger(sess)
+            tab = self._tab(sess)
+            rule = await self._match_trigger(sess, tab)
         except Exception:
             # Navigation can replace the execution context. Retry on the next check.
             return
@@ -675,6 +678,7 @@ class BrowserWorker:
     async def handle_preview(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         sess = self._get_session(session_id)
         after_seq = int(params.get("afterSequence", 0))
+        after_control_rev = params.get("afterControlRevision")
         wait_ms = int(params.get("waitMs", 5000))
         size = str(params.get("size", "thumbnail"))
         await self._ensure_screencast(sess, size)
@@ -682,7 +686,11 @@ class BrowserWorker:
         if sess.latest_frame is not None and sess.latest_frame["sequence"] > after_seq:
             return {"frame": sess.latest_frame, "control": sess.control_state()}
 
-        if wait_ms > 0 and sess.trigger is None:
+        control_changed = (
+            (after_control_rev is None and sess.trigger is not None)
+            or (after_control_rev is not None and sess.control_revision > int(after_control_rev))
+        )
+        if wait_ms > 0 and not control_changed:
             ev = sess.frame_event
             try:
                 await asyncio.wait_for(ev.wait(), timeout=wait_ms / 1000.0)
@@ -1337,9 +1345,11 @@ async def serve(worker: BrowserWorker) -> None:
             elif method == "command":
                 sess = worker._get_session(str(params["sessionId"]))
                 try:
-                    async with asyncio.timeout(int(params["timeoutMs"]) / 1000):
-                        result = await worker.run_command(sess, params["action"])
-                except TimeoutError as exc:
+                    result = await asyncio.wait_for(
+                        worker.run_command(sess, params["action"]),
+                        timeout=int(params["timeoutMs"]) / 1000,
+                    )
+                except (asyncio.TimeoutError, TimeoutError) as exc:
                     raise RuntimeError("Browser command timed out.") from exc
             elif method == "controlState":
                 result = worker._get_session(str(params["sessionId"])).control_state()

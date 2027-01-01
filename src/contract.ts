@@ -319,6 +319,7 @@ export const hostContract = defineRpcContract({
       .object({
         sessionId: sessionIdSchema,
         afterSequence: z.number().int().nonnegative(),
+        afterControlRevision: z.number().int().nonnegative().optional(),
         waitMs: z.number().int().min(0).max(10_000),
         size: previewSizeSchema,
       })
@@ -344,6 +345,7 @@ export const appRpcContract = defineRpcContract({
         threadId: threadIdSchema,
         sessionId: sessionIdSchema,
         afterSequence: z.number().int().nonnegative().default(0),
+        afterControlRevision: z.number().int().nonnegative().optional(),
         size: previewSizeSchema.default("thumbnail"),
       })
       .strict(),
