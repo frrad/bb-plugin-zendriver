@@ -518,14 +518,19 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
             const keys = await bb.storage.kv.list(
               `sessions/${encodeURIComponent(threadId)}/`,
             );
-            const items: SessionInfo[] = [];
-            for (const key of keys.slice(-64)) {
+            const items = await Promise.all(keys.slice(-64).map(async (key) => {
               const parsed = storedSessionSchema.safeParse(
                 await bb.storage.kv.get(key),
               );
-              if (parsed.success) items.push(parsed.data.session);
-            }
-            return { exitCode: 0, stdout: JSON.stringify(items, null, input.options.json ? 0 : 2) };
+              if (!parsed.success) return null;
+              const { session } = parsed.data;
+              if (session.state !== "ready" || Date.now() >= session.expiresAt) return session;
+              const control = await host.call("controlState", { sessionId: session.id }, {
+                hostId: session.hostId, signal: ctx.signal, timeoutMs: 5000,
+              }).catch(() => undefined);
+              return { ...session, ...control };
+            }));
+            return { exitCode: 0, stdout: JSON.stringify(items.filter(Boolean), null, input.options.json ? 0 : 2) };
           },
         }),
 

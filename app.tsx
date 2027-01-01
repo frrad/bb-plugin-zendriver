@@ -51,6 +51,14 @@ interface OverlayTarget {
 // Simple module-level store for the expanded preview overlay
 let activeOverlay: OverlayTarget | null = null;
 const overlayListeners = new Set<() => void>();
+const presentedTriggers = new Map<string, string>();
+
+function rememberPresentedTrigger(sessionId: string, triggerId: string) {
+  presentedTriggers.delete(sessionId);
+  presentedTriggers.set(sessionId, triggerId);
+  const oldest = presentedTriggers.keys().next().value;
+  if (presentedTriggers.size > 128 && oldest) presentedTriggers.delete(oldest);
+}
 
 function setOverlay(target: OverlayTarget | null) {
   activeOverlay = target;
@@ -248,7 +256,6 @@ function ZendriverPreviewCard({
   const isOverlayOpen = overlay?.sessionId === sessionId;
   const regionId = useId();
   const buttonId = useId();
-  const openedTriggerId = useRef<string | null>(null);
 
   const { frame, session, status } = useLivePreview({
     threadId,
@@ -263,8 +270,8 @@ function ZendriverPreviewCard({
   useEffect(() => {
     const trigger = session?.trigger;
     if (!docVisible || !inView || overlay || activeOverlay || !trigger ||
-        session.state !== "ready" || openedTriggerId.current === trigger.id) return;
-    openedTriggerId.current = trigger.id;
+        session.state !== "ready" || presentedTriggers.get(sessionId) === trigger.id) return;
+    rememberPresentedTrigger(sessionId, trigger.id);
     setOverlay({ threadId, sessionId, initialFrame: frame, initialSession: session });
   }, [docVisible, inView, overlay, session, threadId, sessionId, frame]);
 
@@ -495,6 +502,9 @@ function OverlayBody({
   });
 
   const interactive = isHuman(session);
+  useEffect(() => {
+    if (open && session?.trigger) rememberPresentedTrigger(target.sessionId, session.trigger.id);
+  }, [open, session?.trigger, target.sessionId]);
 
   useEffect(() => {
     if (frame?.url && document.activeElement?.getAttribute("data-url-input") !== "true") {

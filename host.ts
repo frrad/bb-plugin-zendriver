@@ -615,8 +615,8 @@ export default experimental_defineHostEntry({
       const res = await sendWorkerRpc(
         runtime,
         "command",
-        { sessionId, action },
-        timeoutMs,
+        { sessionId, action, timeoutMs },
+        timeoutMs + 5000,
       );
       return res as ActionResult;
     },

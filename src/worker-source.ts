@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.2.1";
+export const WORKER_VERSION = "0.2.2";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -272,6 +272,8 @@ class SessionState:
         self.control_mode = "agent"
         self.control_revision = 0
         self.trigger: dict[str, str] | None = None
+        self.human_control = asyncio.Event()
+        self.interruptible_command = False
 
         # Screencast / live preview state
         self.frame_seq = 0
@@ -287,6 +289,18 @@ class SessionState:
             "controlRevision": self.control_revision,
             "trigger": self.trigger,
         }
+
+    def update_control_mode(self, mode: str) -> None:
+        if self.control_mode == mode:
+            return
+        self.control_mode = mode
+        self.control_revision += 1
+        if mode == "human":
+            self.human_control.set()
+        else:
+            self.human_control.clear()
+        self.frame_event.set()
+        self.frame_event = asyncio.Event()
 
 
 class BrowserWorker:
@@ -577,28 +591,32 @@ class BrowserWorker:
     async def _check_triggers(self, sess: SessionState) -> None:
         if not sess.triggers or sess.control_mode != "agent":
             return
+        revision = sess.control_revision
+        tab = sess.active_tab
         try:
             rule = await self._match_trigger(sess)
         except Exception:
             # Navigation can replace the execution context. Retry on the next check.
             return
-        if rule is not None:
+        if rule is not None and sess.control_revision == revision and sess.active_tab is tab:
             sess.trigger = {"id": str(uuid.uuid4()), "ruleId": rule["id"], "action": rule["action"]}
-            sess.control_mode = "human"
-            sess.control_revision += 1
-            sess.frame_event.set()
-            sess.frame_event = asyncio.Event()
+            sess.update_control_mode("human")
 
     async def _watch_triggers(self, sess: SessionState) -> None:
         while True:
             await asyncio.sleep(0.5)
-            if not sess.cmd_lock.locked():
+            if sess.interruptible_command:
+                await self._check_triggers(sess)
+            elif not sess.cmd_lock.locked():
                 async with sess.cmd_lock:
                     await self._check_triggers(sess)
 
     async def set_control_mode(
         self, sess: SessionState, mode: str, expected_trigger_id: str | None,
     ) -> dict[str, Any]:
+        if mode == "human":
+            sess.update_control_mode(mode)
+            return sess.control_state()
         async with sess.cmd_lock:
             if mode == "agent" and sess.trigger is not None:
                 if expected_trigger_id != sess.trigger["id"]:
@@ -612,10 +630,23 @@ class BrowserWorker:
                 sess.trigger = None
             elif mode == "agent" and expected_trigger_id is not None:
                 return sess.control_state()
-            if sess.control_mode != mode:
-                sess.control_mode = mode
-                sess.control_revision += 1
+            sess.update_control_mode(mode)
             return sess.control_state()
+
+    async def _run_interruptible(self, sess: SessionState, action: dict[str, Any]) -> dict[str, Any]:
+        sess.interruptible_command = True
+        command = asyncio.create_task(self.handle_command(sess, action))
+        handoff = asyncio.create_task(sess.human_control.wait())
+        try:
+            done, _ = await asyncio.wait((command, handoff), return_when=asyncio.FIRST_COMPLETED)
+            if command in done:
+                return command.result()
+            return {"ok": False, "url": "", "title": ""}
+        finally:
+            sess.interruptible_command = False
+            command.cancel()
+            handoff.cancel()
+            await asyncio.gather(command, handoff, return_exceptions=True)
 
     async def run_command(self, sess: SessionState, action: dict[str, Any]) -> dict[str, Any]:
         async with sess.cmd_lock:
@@ -626,15 +657,18 @@ class BrowserWorker:
                     "interruption": {"trigger": sess.trigger, "commandRan": False},
                 }
             try:
-                result = await self.handle_command(sess, action)
+                if action["cmd"] in ("wait", "eval"):
+                    result = await self._run_interruptible(sess, action)
+                else:
+                    result = await self.handle_command(sess, action)
             except Exception:
                 await self._check_triggers(sess)
-                if sess.trigger is None:
+                if sess.control_mode != "human":
                     raise
                 result = {"ok": False, "url": "", "title": ""}
             else:
                 await self._check_triggers(sess)
-            if sess.trigger is not None:
+            if sess.control_mode == "human":
                 return {**result, "interruption": {"trigger": sess.trigger, "commandRan": True}}
             return result
 
@@ -1302,7 +1336,11 @@ async def serve(worker: BrowserWorker) -> None:
                 result = await worker.handle_preview(str(params["sessionId"]), params)
             elif method == "command":
                 sess = worker._get_session(str(params["sessionId"]))
-                result = await worker.run_command(sess, params["action"])
+                try:
+                    async with asyncio.timeout(int(params["timeoutMs"]) / 1000):
+                        result = await worker.run_command(sess, params["action"])
+                except TimeoutError as exc:
+                    raise RuntimeError("Browser command timed out.") from exc
             elif method == "controlState":
                 result = worker._get_session(str(params["sessionId"])).control_state()
             elif method == "setControlMode":

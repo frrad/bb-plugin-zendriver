@@ -314,6 +314,27 @@ class TakeoverTriggerTests(unittest.IsolatedAsyncioTestCase):
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
 
+    async def test_trigger_interrupts_in_flight_wait(self) -> None:
+        started = asyncio.Event()
+
+        async def wait_for_page(*_args: Any) -> None:
+            started.set()
+            await asyncio.Future()
+
+        self.worker.handle_command.side_effect = wait_for_page
+        watch = asyncio.create_task(self.worker._watch_triggers(self.session))
+        command = asyncio.create_task(self.worker.run_command(self.session, {"cmd": "wait"}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            self.worker._match_trigger.return_value = self.rule
+            result = await asyncio.wait_for(command, timeout=2)
+            self.assertEqual(result["interruption"]["trigger"]["ruleId"], "verify")
+            self.assertFalse(self.session.cmd_lock.locked())
+        finally:
+            watch.cancel()
+            command.cancel()
+            await asyncio.gather(watch, command, return_exceptions=True)
+
 
 if __name__ == "__main__":
     unittest.main()
