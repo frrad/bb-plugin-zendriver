@@ -1,7 +1,7 @@
 // Embedded Python Zendriver worker daemon.
 // Written to host plugin runtime storage at startup so dist/host.js is 100% self-contained.
 
-export const WORKER_VERSION = "0.2.5";
+export const WORKER_VERSION = "0.2.6";
 
 export const WORKER_PY = String.raw`#!/usr/bin/env python3
 """BB Zendriver host worker — JSON-RPC over newline-delimited stdin/stdout."""
@@ -569,8 +569,8 @@ class BrowserWorker:
             )
             sess.screencast_tab_id = tab_id
             sess.screencast_width = target_width
-            if sess.latest_frame is None:
-                await self._capture_fallback_frame(sess, tab)
+        if sess.latest_frame is None:
+            await self._capture_fallback_frame(sess, tab)
 
     async def _match_trigger(
         self, sess: SessionState, tab: zd.Tab | None = None,
