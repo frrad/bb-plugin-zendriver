@@ -78,7 +78,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
     },
     useXvfb: {
       type: "boolean",
-      label: "Run headed Chrome in Xvfb (Linux); off uses existing DISPLAY",
+      label: "Run headed Chrome in Xvfb on Linux",
       default: true,
     },
     ignoreGpuBlocklist: {
