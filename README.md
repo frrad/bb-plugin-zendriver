@@ -12,10 +12,11 @@ Stealth headed Google Chrome browser sessions for [BB](https://getbb.app), power
 ## Host Requirements
 
 - Official **Google Chrome** (`google-chrome-stable` / `google-chrome` on Linux, `Google Chrome.app` on macOS), or an explicit `browserPath` in plugin settings.
-- **`Xvfb`** on Linux hosts:
+- **`Xvfb`** on Linux hosts by default:
   ```bash
   sudo apt install -y xvfb
   ```
+  To use an existing X11 display, set the plugin's `useXvfb` option to `false`. The BB host daemon must have `DISPLAY` set and be able to access that display.
 - **Python 3** (and optionally `uv`) on the browser host. The plugin automatically creates and manages its own pinned `zendriver` virtualenv on first open.
 
 ## Install

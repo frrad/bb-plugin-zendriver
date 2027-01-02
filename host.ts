@@ -405,11 +405,17 @@ async function ensureProfileRuntime(opts: {
       await pendingTeardown;
     }
 
+    let displayEnv = process.env.DISPLAY;
+    if (process.platform === "linux" && !opts.useXvfb && !displayEnv) {
+      throw new Error(
+        "Set DISPLAY in the BB host daemon environment or enable useXvfb in plugin settings.",
+      );
+    }
+
     const chromePath = await findGoogleChrome(opts.browserPath);
     const { pythonPath, workerPath } = await ensurePythonRuntime(opts.dataDir);
 
     let xvfbProc: ChildProcess | null = null;
-    let displayEnv = process.env.DISPLAY;
 
     if (process.platform === "linux" && opts.useXvfb) {
       const xvfbPath = await findXvfb();

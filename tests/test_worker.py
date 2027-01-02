@@ -10,7 +10,7 @@ import tempfile
 import time
 import types
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +246,15 @@ class WorkerUnitTests(unittest.TestCase):
         self.assertTrue(tab_a.closed)
         self.assertTrue(popup_a.closed)
         self.assertFalse(tab_b.closed)
+
+    def test_build_browser_args_sets_x11_only_on_linux(self) -> None:
+        with patch.object(sys, "platform", "linux"):
+            linux_args = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=False)
+        with patch.object(sys, "platform", "darwin"):
+            mac_args = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=False)
+
+        self.assertIn("--ozone-platform=x11", linux_args)
+        self.assertNotIn("--ozone-platform=x11", mac_args)
 
     def test_build_browser_args_gpu_detection(self) -> None:
         with_gpu = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=True, has_dri=True)
