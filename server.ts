@@ -281,7 +281,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
         {
           sessionId,
           afterSequence,
-          afterControlRevision,
+          ...(afterControlRevision !== undefined ? { afterControlRevision } : {}),
           waitMs: PREVIEW_WAIT_MS,
           size,
         },
@@ -300,7 +300,11 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
       requireReady(rec);
       const control = await host.call(
         "setControlMode",
-        { sessionId, controlMode, expectedTriggerId },
+        {
+          sessionId,
+          controlMode,
+          ...(expectedTriggerId !== undefined ? { expectedTriggerId } : {}),
+        },
         { hostId: rec.session.hostId, signal: shutdown.signal, timeoutMs: 140_000 },
       );
       requireReady(rec);
@@ -429,7 +433,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
             const browserPath = cfg.browserPath.trim() || undefined;
             await host.call(
               "prepare",
-              { browserPath },
+              browserPath !== undefined ? { browserPath } : {},
               { hostId, signal: ctx.signal, timeoutMs: 180_000 },
             );
 
@@ -455,7 +459,7 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
                 sessionId: id,
                 profile,
                 ephemeral,
-                browserPath,
+                ...(browserPath !== undefined ? { browserPath } : {}),
                 useXvfb: cfg.useXvfb,
                 ignoreGpuBlocklist: cfg.ignoreGpuBlocklist,
                 triggers,

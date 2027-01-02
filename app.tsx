@@ -179,7 +179,9 @@ function useLivePreview(opts: {
           threadId,
           sessionId,
           afterSequence: seqRef.current,
-          afterControlRevision: controlRevisionRef.current,
+          ...(controlRevisionRef.current !== undefined
+            ? { afterControlRevision: controlRevisionRef.current }
+            : {}),
           size,
         });
         if (cancelled) return;
@@ -555,7 +557,9 @@ function OverlayBody({
         threadId: target.threadId,
         sessionId: target.sessionId,
         controlMode: next,
-        expectedTriggerId: session?.trigger?.id,
+        ...(session?.trigger?.id
+          ? { expectedTriggerId: session.trigger.id }
+          : {}),
       });
       setSession(updated);
     } catch (err) {
