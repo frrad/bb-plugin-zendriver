@@ -56,6 +56,9 @@ def _load_worker_module() -> Any:
     dom_mod.resolve_node = _rec("resolve_node")  # type: ignore[attr-defined]
 
     page_mod.capture_screenshot = _rec("capture_screenshot")  # type: ignore[attr-defined]
+    page_mod.start_screencast = _rec("start_screencast")  # type: ignore[attr-defined]
+    page_mod.stop_screencast = _rec("stop_screencast")  # type: ignore[attr-defined]
+    page_mod.screencast_frame_ack = _rec("screencast_frame_ack")  # type: ignore[attr-defined]
     page_mod.ScreencastFrame = object  # type: ignore[attr-defined]
 
     cdp_mod.input_ = input_mod  # type: ignore[attr-defined]
@@ -119,6 +122,9 @@ class FakeTab:
 
     async def evaluate(self, _expr: str, await_promise: bool = False) -> Any:
         return self.selection_text
+
+    def add_handler(self, _event_type: Any, _handler: Any) -> None:
+        return None
 
 
 class WorkerUnitTests(unittest.TestCase):
@@ -270,6 +276,36 @@ class WorkerUnitTests(unittest.TestCase):
         disabled = WORKER_MOD._build_browser_args(ignore_gpu_blocklist=False, has_dri=True)
         self.assertNotIn("--ignore-gpu-blocklist", disabled)
         self.assertNotIn("--use-gl=angle", disabled)
+
+    def test_ensure_screencast_retries_fallback_frame_until_captured(self) -> None:
+        tab = FakeTab()
+        w, sess = self._make_worker(tab)
+        attempts = 0
+
+        async def flaky_capture(s: Any, _t: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                s.frame_seq = 1
+                s.latest_frame = {"sequence": 1}
+
+        w._capture_fallback_frame = flaky_capture
+
+        # First call starts screencast and tries fallback capture (fails -> latest_frame still None)
+        asyncio.run(w._ensure_screencast(sess, "thumbnail"))
+        self.assertEqual(attempts, 1)
+        self.assertIsNone(sess.latest_frame)
+
+        # Second call does not restart screencast, but retries fallback capture until a frame exists
+        asyncio.run(w._ensure_screencast(sess, "thumbnail"))
+        self.assertEqual(attempts, 2)
+        self.assertEqual(sess.latest_frame, {"sequence": 1})
+
+        # Third call skips fallback capture now that latest_frame is populated
+        asyncio.run(w._ensure_screencast(sess, "thumbnail"))
+        self.assertEqual(attempts, 2)
+        starts = [e for e in tab.sent if e.get("op") == "start_screencast"]
+        self.assertEqual(len(starts), 1)
 
 
 class TakeoverTriggerTests(unittest.IsolatedAsyncioTestCase):

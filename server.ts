@@ -269,11 +269,12 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
   bb.rpc.register(appRpcContract, {
     async preview({ threadId, sessionId, afterSequence, afterControlRevision, size }) {
       const rec = await getOwned(threadId, sessionId);
-      if (
-        rec.session.state !== "ready" ||
-        Date.now() >= rec.session.expiresAt
-      ) {
+      if (rec.session.state !== "ready") {
         return { session: rec.session, frame: null };
+      }
+      if (Date.now() >= rec.session.expiresAt) {
+        const closed = await closeSession(rec, "closed");
+        return { session: closed, frame: null };
       }
       const { frame, control } = await host.call(
         "preview",
@@ -287,6 +288,10 @@ export default async function zendriverPlugin(bb: BbPluginApi) {
         { hostId: rec.session.hostId, signal: shutdown.signal },
       );
       if (rec.session.state !== "ready") return { session: rec.session, frame: null };
+      if (!control) {
+        const stopped = await closeSession(rec, "stopped");
+        return { session: stopped, frame: null };
+      }
       return { session: { ...rec.session, ...control }, frame };
     },
 
